@@ -498,6 +498,41 @@ fn timed_search_gracefully_handles_abort_and_uses_incomplete_search_when_possibl
 }
 
 #[test]
+fn interrupted_timed_depth_keeps_completed_pv() {
+    let engine = TestEngine::new();
+    let mut searcher = search_static_depth(&engine, DEFAULT_FEN, 3, false);
+    let completed = root_pv(&searcher);
+    let nodes = searcher.search_data[0].cumul_positions_searched;
+
+    searcher.search_config.search_mode = SearchMode::StaticTime(60_000);
+    searcher.start_search(
+        &engine.move_gen,
+        &engine.zobrist,
+        Some(Arc::new(AtomicBool::new(true))),
+    );
+
+    assert_eq!(searcher.search_data[0].completed_depth, 3);
+    assert_eq!(searcher.search_data[0].cumul_positions_searched - nodes, 256);
+    assert_eq!(root_pv(&searcher), completed);
+}
+
+#[test]
+fn clock_search_respects_zero_soft_and_hard_budgets() {
+    let engine = TestEngine::new();
+    let start = engine.position(DEFAULT_FEN);
+    for (hard_ms, expected_depth) in [(0, 0), (60_000, 1)] {
+        let mut searcher = Searcher::from(&start, MULTITHREADED);
+        searcher.search_config.search_mode = SearchMode::Clock { soft_ms: 0, hard_ms };
+        searcher.start_search(&engine.move_gen, &engine.zobrist, None);
+
+        assert_eq!(searcher.search_data[0].completed_depth, expected_depth);
+        let pv = root_pv(&searcher);
+        assert_eq!(pv.len(), 1);
+        assert_legal_pv(&engine, &start, &pv);
+    }
+}
+
+#[test]
 fn static_depth_observes_preset_kill_switch_at_poll_interval() {
     let engine = TestEngine::new();
     let start = engine.position(DEFAULT_FEN);

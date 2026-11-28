@@ -23,6 +23,37 @@ const PINNED_PIECES_FEN: &str = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R
 const PROMOTION_FEN: &str = "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8";
 static TIMING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn clock_budget_matches_examples() {
+    for (moves_to_go, soft_ms, hard_ms) in [
+        (None, 431, 1724),
+        (Some(5), 2072, 6657),
+        (Some(1), 7988, 9985),
+    ] {
+        assert_eq!(
+            SearchMode::time_control(10_000, 100, moves_to_go, 15),
+            SearchMode::Clock { soft_ms, hard_ms },
+        );
+    }
+}
+
+#[test]
+fn clock_budget_clamps_horizon_and_respects_available_time() {
+    for (remaining, increment, moves_to_go, soft_ms, hard_ms) in [
+        (10_000, 0, 0, 7988, 9985),
+        (615, 0, u64::MAX, 10, 40),
+        (25, 0, 28, 0, 5),
+        (18, 0, 28, 0, 2),
+        (10_000, u64::MAX, 28, 6657, 6657),
+        (10, u64::MAX, 28, 0, 0),
+    ] {
+        assert_eq!(
+            SearchMode::time_control(remaining, increment, Some(moves_to_go), 15),
+            SearchMode::Clock { soft_ms, hard_ms },
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TimedSearchCase {
     name: &'static str,
@@ -86,7 +117,7 @@ fn timed_searcher(
 fn static_search_budget(time_limit_ms: u64) -> Duration {
     match SearchMode::static_time_with_margin(time_limit_ms) {
         SearchMode::StaticTime(search_time_ms) => Duration::from_millis(search_time_ms),
-        SearchMode::StaticDepth(_) => unreachable!("static time constructor returned a depth"),
+        _ => unreachable!("static time constructor returned a different search mode"),
     }
 }
 

@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     repr::_move,
-    search::{searcher::MAX_SEARCH_DEPTH, tt::DEFAULT_TT_SIZE_MB},
+    search::{search_config::SEARCH_RESPONSE_MARGIN, searcher::MAX_SEARCH_DEPTH, tt::DEFAULT_TT_SIZE_MB},
     utils::fen_tool::DEFAULT_FEN,
 };
 
@@ -49,6 +49,7 @@ pub struct SetOptionCommand {
 pub(super) enum UciOptionId {
     Hash,
     Threads,
+    MoveOverhead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +87,16 @@ pub(super) const UCI_OPTIONS: &[UciOptionSpec] = &[
             min: 1,
             max: 1,
         },
-    }
+    },
+    UciOptionSpec {
+        id: UciOptionId::MoveOverhead,
+        name: "Move Overhead",
+        kind: UciOptionKind::Spin {
+            default: SEARCH_RESPONSE_MARGIN as i64,
+            min: 0,
+            max: 5000,
+        },
+    },
 ];
 
 impl fmt::Display for UciOptionSpec {
@@ -125,6 +135,7 @@ pub struct GoCommand {
     pub btime: Option<u64>,
     pub winc: Option<u64>,
     pub binc: Option<u64>,
+    pub movestogo: Option<u64>,
     pub movetime: Option<u64>,
     pub depth: Option<usize>,
 }
@@ -150,6 +161,7 @@ impl GoCommand {
             btime: Some(btime),
             winc: Some(winc),
             binc: Some(binc),
+            movestogo: None,
             movetime: None,
             depth: None,
         }
@@ -162,6 +174,7 @@ impl GoCommand {
             btime: None,
             winc: None,
             binc: None,
+            movestogo: None,
             movetime: Some(movetime),
             depth: None,
         }
@@ -174,6 +187,7 @@ impl GoCommand {
             btime: None,
             winc: None,
             binc: None,
+            movestogo: None,
             movetime: None,
             depth: Some(depth),
         }
