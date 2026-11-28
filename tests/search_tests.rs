@@ -62,9 +62,28 @@ fn assert_legal_pv(engine: &TestEngine, start: &Position, pv: &[u32]) {
 }
 
 #[test]
+fn reverse_futility_prunes_before_the_fifty_move_safeguard() {
+    let engine = TestEngine::new();
+    for (clock, searched) in [(88, false), (89, true)] {
+        let fen = format!("4k3/8/8/8/8/8/q7/R3K3 w - - {clock} 1");
+        let searcher = search_static_depth(&engine, &fen, 2, true);
+        // Rxa2 sets alpha, then Kf1 gives Black a static score well above beta.
+        let child = engine.position(&format!("4k3/8/8/8/8/8/q7/R4K2 b - - {} 1", clock + 1));
+        let key = Zobrist::zkey50_adjusted(child.zhash, child.board.half_move_clock);
+        assert_eq!(
+            searcher.tt.probe(key).is_some_and(|entry| entry.depth() == 1),
+            searched,
+            "half-move clock {}",
+            child.board.half_move_clock
+        );
+    }
+}
+
+#[test]
 fn razor_probe_searches_captures_and_skips_quiet_moves() {
     let engine = TestEngine::new();
-    let start = engine.position("4k3/8/8/8/8/8/q7/R3K3 w - - 0 1");
+    // The high half-move clock lets the search reach the razor probe.
+    let start = engine.position("4k3/8/8/8/8/8/q7/R3K3 w - - 89 1");
     let find_move = |pos: &Position, name| {
         pos.legal_search_moves()
             .iter()
