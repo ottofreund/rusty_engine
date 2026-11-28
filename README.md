@@ -87,8 +87,10 @@ quit
 ```
 
 Supported search modes are `go depth <plies>`, `go movetime <milliseconds>`, or
-clock-based `go` commands using `wtime`, `btime`, `winc`, and `binc`. Positions
-may use `startpos` or a FEN followed by optional UCI moves. `ucinewgame` clears
+clock-based `go` commands using `wtime`, `btime`, `winc`, `binc`, and optional
+`movestogo`. The `Move Overhead` spin option reserves time from the clock and
+defaults to 15 ms in release builds and 65 ms in debug builds. Positions may use
+`startpos` or a FEN followed by optional UCI moves. `ucinewgame` clears
 search state between games, while `stop` cooperatively cancels an active search.
 The non-standard `d` command prints the current board. The UCI `Hash` spin option
 configures the transposition table in MB, with a default of 16 and an accepted
