@@ -22,6 +22,8 @@ use std::sync::{
 const MATE_IN_ONE_FEN: &str = "7k/8/5KQ1/8/8/8/8/8 w - - 0 1";
 const QUIET_MATERIAL_DISADVANTAGE_FEN: &str = "6qk/8/8/8/8/8/8/K7 w - - 0 1";
 const FORCED_INSUFFICIENT_MATERIAL_CAPTURE_FEN: &str = "5b2/8/8/8/8/1k6/8/Kr6 w - - 0 1";
+// At the stop check, the interrupted iteration has a longer PV than the last completed one.
+const CANCEL_TEST_FEN: &str = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
 const STOP_CHECK_INTERVAL_NODES: u64 = 8192;
 const CANCEL_TEST_DEPTH: usize = 9;
 
@@ -62,9 +64,28 @@ fn assert_legal_pv(engine: &TestEngine, start: &Position, pv: &[u32]) {
 }
 
 #[test]
+fn reverse_futility_prunes_before_the_fifty_move_safeguard() {
+    let engine = TestEngine::new();
+    for (clock, searched) in [(88, false), (89, true)] {
+        let fen = format!("4k3/8/8/8/8/8/q7/R3K3 w - - {clock} 1");
+        let searcher = search_static_depth(&engine, &fen, 2, true);
+        // Rxa2 sets alpha, then Kf1 gives Black a static score well above beta.
+        let child = engine.position(&format!("4k3/8/8/8/8/8/q7/R4K2 b - - {} 1", clock + 1));
+        let key = Zobrist::zkey50_adjusted(child.zhash, child.board.half_move_clock);
+        assert_eq!(
+            searcher.tt.probe(key).is_some_and(|entry| entry.depth() == 1),
+            searched,
+            "half-move clock {}",
+            child.board.half_move_clock
+        );
+    }
+}
+
+#[test]
 fn razor_probe_searches_captures_and_skips_quiet_moves() {
     let engine = TestEngine::new();
-    let start = engine.position("4k3/8/8/8/8/8/q7/R3K3 w - - 0 1");
+    // The high half-move clock lets the search reach the razor probe.
+    let start = engine.position("4k3/8/8/8/8/8/q7/R3K3 w - - 89 1");
     let find_move = |pos: &Position, name| {
         pos.legal_search_moves()
             .iter()
@@ -535,7 +556,7 @@ fn clock_search_respects_zero_soft_and_hard_budgets() {
 #[test]
 fn static_depth_observes_preset_kill_switch_at_poll_interval() {
     let engine = TestEngine::new();
-    let start = engine.position(DEFAULT_FEN);
+    let start = engine.position(CANCEL_TEST_FEN);
     let mut killed = Searcher::from(&start, MULTITHREADED);
     killed.search_config.search_mode = SearchMode::StaticDepth(CANCEL_TEST_DEPTH);
     killed.search_config.log_diagnostics = false;
@@ -670,7 +691,7 @@ fn abort_before_first_root_move_restores_prior_pv() {
 #[test]
 fn sync_after_interruption_preserves_completed_work_and_retries_unfinished_depth() {
     let engine = TestEngine::new();
-    let mut pos = engine.position(DEFAULT_FEN);
+    let mut pos = engine.position(CANCEL_TEST_FEN);
     let mut searcher = Searcher::from(&pos, MULTITHREADED);
     searcher.search_config.search_mode = SearchMode::StaticDepth(CANCEL_TEST_DEPTH);
     searcher.start_search(

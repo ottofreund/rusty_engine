@@ -19,6 +19,7 @@ const EVAL_QUIT: i16 = 31111;
 const ASPIRATION_MIN_DEPTH: usize = 5;
 const ASPIRATION_DELTA: i16 = 32;
 const NULL_MOVE_REDUCTION: i16 = 3;
+const REVERSE_FUTILITY_MARGIN_PER_DEPTH: i16 = 95;
 const FUTILITY_BASE_MARGIN: i16 = 60;
 const FUTILITY_MARGIN_PER_DEPTH: i16 = 40;
 
@@ -340,7 +341,7 @@ impl Searcher {
             }
 
             let in_check = pos.board.nof_checkers != 0;
-            let razor_allowed = use_quiescence && ply > 0 && !in_check && alpha < MATE_BOUND;
+            let can_prune_with_quiescence = use_quiescence && ply > 0 && !in_check && alpha < MATE_BOUND;
             let null_move_allowed = !is_pv_node
                 && d > 1 + NULL_MOVE_REDUCTION
                 && !in_check
@@ -349,16 +350,28 @@ impl Searcher {
                 && pos.board.half_move_clock < 96
                 && pos.board.has_non_pawn_material();
             let can_prune_quiets = ply > 0 && !in_check && alpha >= 0 && beta < MATE_BOUND;
-            let static_eval = if razor_allowed || null_move_allowed || can_prune_quiets {
+            let static_eval = if can_prune_with_quiescence || null_move_allowed || can_prune_quiets {
                 evaluator.eval(pos.board.pieces, pos.board.turn, pos.board.late_game_phase)
             } else {
                 0
             };
 
-            if razor_allowed {
+            if can_prune_with_quiescence {
+                if d <= 6
+                    && !is_pv_node
+                    && alpha > -MATE_BOUND
+                    && beta.abs() < MATE_BOUND
+                    && pos.board.half_move_clock < 90
+                    && static_eval >= beta + REVERSE_FUTILITY_MARGIN_PER_DEPTH * d
+                    && pos.board.has_non_pawn_material()
+                { //can reverse futility prune?
+                    search_data.ab_cutoffs += 1;
+                    return beta + ((i32::from(static_eval) - i32::from(beta)) / 2) as i16;
+                }
+
                 let depth = i32::from(d);
                 let margin = 245 + 140 * depth * depth;
-                if i32::from(static_eval) < i32::from(alpha) - margin {
+                if i32::from(static_eval) < i32::from(alpha) - margin { //can razor?
                     let value = Searcher::quiescence(
                         ply, alpha - 1, alpha, false, Some(static_eval), pos, evaluator,
                         search_data, move_gen, zobrist, control, tt,
