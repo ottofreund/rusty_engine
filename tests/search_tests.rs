@@ -22,6 +22,8 @@ use std::sync::{
 const MATE_IN_ONE_FEN: &str = "7k/8/5KQ1/8/8/8/8/8 w - - 0 1";
 const QUIET_MATERIAL_DISADVANTAGE_FEN: &str = "6qk/8/8/8/8/8/8/K7 w - - 0 1";
 const FORCED_INSUFFICIENT_MATERIAL_CAPTURE_FEN: &str = "5b2/8/8/8/8/1k6/8/Kr6 w - - 0 1";
+// At the stop check, the interrupted iteration has a longer PV than the last completed one.
+const CANCEL_TEST_FEN: &str = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
 const STOP_CHECK_INTERVAL_NODES: u64 = 8192;
 const CANCEL_TEST_DEPTH: usize = 9;
 
@@ -517,12 +519,46 @@ fn timed_search_gracefully_handles_abort_and_uses_incomplete_search_when_possibl
 }
 
 #[test]
-fn static_depth_observes_preset_kill_switch_at_poll_interval() {
+fn interrupted_timed_depth_keeps_completed_pv() {
+    let engine = TestEngine::new();
+    let mut searcher = search_static_depth(&engine, DEFAULT_FEN, 3, false);
+    let completed = root_pv(&searcher);
+    let nodes = searcher.search_data[0].cumul_positions_searched;
+
+    searcher.search_config.search_mode = SearchMode::StaticTime(60_000);
+    searcher.start_search(
+        &engine.move_gen,
+        &engine.zobrist,
+        Some(Arc::new(AtomicBool::new(true))),
+    );
+
+    assert_eq!(searcher.search_data[0].completed_depth, 3);
+    assert_eq!(searcher.search_data[0].cumul_positions_searched - nodes, 256);
+    assert_eq!(root_pv(&searcher), completed);
+}
+
+#[test]
+fn clock_search_respects_zero_soft_and_hard_budgets() {
     let engine = TestEngine::new();
     let start = engine.position(DEFAULT_FEN);
+    for (hard_ms, expected_depth) in [(0, 0), (60_000, 1)] {
+        let mut searcher = Searcher::from(&start, MULTITHREADED);
+        searcher.search_config.search_mode = SearchMode::Clock { soft_ms: 0, hard_ms };
+        searcher.start_search(&engine.move_gen, &engine.zobrist, None);
+
+        assert_eq!(searcher.search_data[0].completed_depth, expected_depth);
+        let pv = root_pv(&searcher);
+        assert_eq!(pv.len(), 1);
+        assert_legal_pv(&engine, &start, &pv);
+    }
+}
+
+#[test]
+fn static_depth_observes_preset_kill_switch_at_poll_interval() {
+    let engine = TestEngine::new();
+    let start = engine.position(CANCEL_TEST_FEN);
     let mut killed = Searcher::from(&start, MULTITHREADED);
     killed.search_config.search_mode = SearchMode::StaticDepth(CANCEL_TEST_DEPTH);
-    killed.search_config.quiescence = false;
     killed.search_config.log_diagnostics = false;
     killed.search_config.log_uci_diagnostics = true;
     let kill_switch = Arc::new(AtomicBool::new(true));
@@ -539,7 +575,6 @@ fn static_depth_observes_preset_kill_switch_at_poll_interval() {
 
     let mut completed = Searcher::from(&start, MULTITHREADED);
     completed.search_config.search_mode = SearchMode::StaticDepth(interrupted_depth - 1);
-    completed.search_config.quiescence = false;
     completed.search_config.log_diagnostics = false;
     completed.search_config.log_uci_diagnostics = false;
     completed.start_search(&engine.move_gen, &engine.zobrist, None);
@@ -590,6 +625,39 @@ fn static_depth_observes_preset_kill_switch_at_poll_interval() {
 }
 
 #[test]
+fn interrupted_aspiration_retry_keeps_fail_high_move() {
+    let engine = TestEngine::new();
+    let fen = "4k3/8/5p2/4p3/3Q4/8/8/4K3 w - - 0 1";
+    let mut searcher = search_static_depth(&engine, fen, 5, true);
+    let root_hash = searcher.positions[0].zhash;
+    let score = searcher.search_data[0].completed_score();
+    assert_ne!(
+        _move::to_string(searcher.collect_best_move().unwrap(), true),
+        "d4a7"
+    );
+
+    // The first depth-6 attempt fails high after 3546 nodes.
+    searcher.search_data[0].positions_searched = STOP_CHECK_INTERVAL_NODES - 3546;
+    searcher.search_config.search_mode = SearchMode::StaticDepth(6);
+    searcher.start_search(
+        &engine.move_gen,
+        &engine.zobrist,
+        Some(Arc::new(AtomicBool::new(true))),
+    );
+
+    let entry = searcher.tt.probe(root_hash).unwrap();
+    assert_eq!(entry.depth(), 6);
+    assert!(entry.bound_type() == TTEntryType::LowerBound);
+    assert_eq!(
+        _move::to_string(searcher.collect_best_move().unwrap(), true),
+        "d4a7"
+    );
+    assert_eq!(searcher.collect_ponder_move(), None);
+    assert_eq!(searcher.search_data[0].completed_depth, 5);
+    assert_eq!(searcher.search_data[0].completed_score(), score);
+}
+
+#[test]
 fn abort_before_first_root_move_restores_prior_pv() {
     let engine = TestEngine::new();
     let mut searcher = search_static_depth(&engine, DEFAULT_FEN, 3, false);
@@ -623,9 +691,8 @@ fn abort_before_first_root_move_restores_prior_pv() {
 #[test]
 fn sync_after_interruption_preserves_completed_work_and_retries_unfinished_depth() {
     let engine = TestEngine::new();
-    let mut pos = engine.position(DEFAULT_FEN);
+    let mut pos = engine.position(CANCEL_TEST_FEN);
     let mut searcher = Searcher::from(&pos, MULTITHREADED);
-    searcher.search_config.quiescence = false;
     searcher.search_config.search_mode = SearchMode::StaticDepth(CANCEL_TEST_DEPTH);
     searcher.start_search(
         &engine.move_gen,

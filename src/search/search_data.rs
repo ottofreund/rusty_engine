@@ -15,6 +15,7 @@ pub struct SearchData {
     pub pv: [u32; TRIANG_PV_TABLE_SIZE],
     /// Nominal depth of the last completed iteration, independent of PV length.
     pub completed_depth: usize,
+    pub(super) completed_score: Option<i16>,
     // Start of every ply row followed by the final one-past-end table boundary.
     pub pv_ply_indices: Vec<usize>,
     pub mate_in: Option<u32>,
@@ -24,6 +25,7 @@ pub struct SearchData {
     pub see_helper: SeeWorker,
     //per search data
     pub positions_searched: u64,
+    pub(super) root_best_move_nodes: u64,
     pub stand_pat_cutoffs: u64,
     pub ab_cutoffs: u64,
     pub sel_depth: usize,
@@ -37,6 +39,7 @@ impl SearchData {
     pub fn reset(&mut self) {
         self.pv.fill(NULL_MOVE);
         self.completed_depth = 0;
+        self.completed_score = None;
         self.pv_ply_indices = get_triang_pv_ply_idx_table(1);
         self.history_table.fill(0);
         self.mate_in = None;
@@ -51,6 +54,7 @@ impl SearchData {
         return Self {
             pv: [NULL_MOVE; TRIANG_PV_TABLE_SIZE],
             completed_depth: 0,
+            completed_score: None,
             pv_ply_indices: get_triang_pv_ply_idx_table(1),
             mate_in: None,
             board_hash_history: board_hash_history,
@@ -58,6 +62,7 @@ impl SearchData {
             history_table: [0; 2 * 64 * 64],
             see_helper: SeeWorker::default(),
             positions_searched: 0,
+            root_best_move_nodes: 0,
             stand_pat_cutoffs: 0,
             ab_cutoffs: 0,
             sel_depth: 0,
@@ -70,6 +75,11 @@ impl SearchData {
             board_hash_history,
             ..Self::new(pos)
         }
+    }
+
+    /// Score from the last completed iteration at the current root.
+    pub fn completed_score(&self) -> Option<i16> {
+        self.completed_score
     }
 
     pub fn in_three_fold(&self, pos: &Position) -> bool {
@@ -87,6 +97,7 @@ impl SearchData {
 
     pub fn reset_temp_performance_data(&mut self) {
         self.positions_searched = 0;
+        self.root_best_move_nodes = 0;
         self.ab_cutoffs = 0;
         self.sel_depth = 0;
         self.stand_pat_cutoffs = 0;

@@ -75,6 +75,9 @@ fn apply_resolved_option(cpu_game: &mut CpuGame, option: (UciOptionId, UciOption
                 println!("info string Rusty only supports 1 thread, ignoring Threads option");
             }
         }
+        (UciOptionId::MoveOverhead, UciOptionValue::Spin(overhead_ms)) => {
+            cpu_game.searcher.search_config.move_overhead_ms = overhead_ms as u64;
+        }
     }
 }
 
@@ -154,21 +157,23 @@ pub async fn listen(cpu_game: CpuGame) {
                                 .name("uci-search-thread".into())
                                 .stack_size(32 * 1024 * 1024)
                                 .spawn(move || {
+                            let config = &mut game.searcher.search_config;
                             if let Some(movetime) = gc.movetime {
-                                game.searcher.search_config.search_mode =
-                                    SearchMode::static_time_with_margin(movetime);
+                                config.search_mode = SearchMode::static_time_with_margin(movetime);
                             } else if let (Some(wtime), Some(btime)) = (gc.wtime, gc.btime) {
-                                game.searcher.search_config.search_mode =
-                                    SearchMode::time_control_with_margin(
-                                        wtime,
-                                        btime,
-                                        gc.winc.unwrap_or(0),
-                                        gc.binc.unwrap_or(0),
-                                        game.searcher.positions[0].board.turn == WHITE,
-                                    );
+                                let (remaining, increment) = if game.position.board.turn == WHITE {
+                                    (wtime, gc.winc.unwrap_or(0))
+                                } else {
+                                    (btime, gc.binc.unwrap_or(0))
+                                };
+                                config.search_mode = SearchMode::time_control(
+                                    remaining,
+                                    increment,
+                                    gc.movestogo,
+                                    config.move_overhead_ms,
+                                );
                             } else if let Some(depth) = gc.depth {
-                                game.searcher.search_config.search_mode =
-                                    SearchMode::StaticDepth(depth);
+                                config.search_mode = SearchMode::StaticDepth(depth);
                             }
                             game.searcher.start_search(
                                 &game.move_gen,
@@ -327,6 +332,7 @@ fn parse_go_command(parts: &[&str]) -> Option<GoCommand> {
         btime: parse_go_value(parts, "btime")?,
         winc: parse_go_value(parts, "winc")?,
         binc: parse_go_value(parts, "binc")?,
+        movestogo: parse_go_value(parts, "movestogo")?,
         movetime: None,
         depth: None,
     })
