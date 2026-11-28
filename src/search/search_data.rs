@@ -25,6 +25,7 @@ pub struct SearchData {
     pub see_helper: SeeWorker,
     //per search data
     pub positions_searched: u64,
+    pub(super) root_best_move_nodes: u64,
     pub stand_pat_cutoffs: u64,
     pub ab_cutoffs: u64,
     pub sel_depth: usize,
@@ -61,6 +62,7 @@ impl SearchData {
             history_table: [0; 2 * 64 * 64],
             see_helper: SeeWorker::default(),
             positions_searched: 0,
+            root_best_move_nodes: 0,
             stand_pat_cutoffs: 0,
             ab_cutoffs: 0,
             sel_depth: 0,
@@ -95,6 +97,7 @@ impl SearchData {
 
     pub fn reset_temp_performance_data(&mut self) {
         self.positions_searched = 0;
+        self.root_best_move_nodes = 0;
         self.ab_cutoffs = 0;
         self.sel_depth = 0;
         self.stand_pat_cutoffs = 0;
