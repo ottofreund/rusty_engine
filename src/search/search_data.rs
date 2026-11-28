@@ -15,6 +15,7 @@ pub struct SearchData {
     pub pv: [u32; TRIANG_PV_TABLE_SIZE],
     /// Nominal depth of the last completed iteration, independent of PV length.
     pub completed_depth: usize,
+    pub(super) completed_score: Option<i16>,
     // Start of every ply row followed by the final one-past-end table boundary.
     pub pv_ply_indices: Vec<usize>,
     pub mate_in: Option<u32>,
@@ -38,6 +39,7 @@ impl SearchData {
     pub fn reset(&mut self) {
         self.pv.fill(NULL_MOVE);
         self.completed_depth = 0;
+        self.completed_score = None;
         self.pv_ply_indices = get_triang_pv_ply_idx_table(1);
         self.history_table.fill(0);
         self.mate_in = None;
@@ -52,6 +54,7 @@ impl SearchData {
         return Self {
             pv: [NULL_MOVE; TRIANG_PV_TABLE_SIZE],
             completed_depth: 0,
+            completed_score: None,
             pv_ply_indices: get_triang_pv_ply_idx_table(1),
             mate_in: None,
             board_hash_history: board_hash_history,
@@ -72,6 +75,11 @@ impl SearchData {
             board_hash_history,
             ..Self::new(pos)
         }
+    }
+
+    /// Score from the last completed iteration at the current root.
+    pub fn completed_score(&self) -> Option<i16> {
+        self.completed_score
     }
 
     pub fn in_three_fold(&self, pos: &Position) -> bool {

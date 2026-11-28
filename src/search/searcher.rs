@@ -16,6 +16,8 @@ const ALPHA_INIT: i16 = -i16::MAX;
 const BETA_INIT: i16 = i16::MAX;
 const EVAL_INIT: i16 = -i16::MAX;
 const EVAL_QUIT: i16 = 31111;
+const ASPIRATION_MIN_DEPTH: usize = 5;
+const ASPIRATION_DELTA: i16 = 32;
 const NULL_MOVE_REDUCTION: i16 = 3;
 const FUTILITY_BASE_MARGIN: i16 = 60;
 const FUTILITY_MARGIN_PER_DEPTH: i16 = 40;
@@ -168,6 +170,7 @@ impl Searcher {
         let e: usize = if self.multithreaded { THREAD_COUNT } else { 1 };
         for i in 0..e {
             self.positions[i] = (*new_pos).clone();
+            self.search_data[i].completed_score = None;
             if mov.is_some() && _move::is_unrepeatable(mov.unwrap()) {
                 self.search_data[i].board_hash_history.clear();
             }
@@ -572,7 +575,8 @@ impl Searcher {
                     eval = new_eval;
                     best_move = mov;
                     
-                    if !is_null_window { //child ply's pv appended to this ply's pv
+                    // A root move that fails low cannot replace the fallback PV on interruption.
+                    if !is_null_window && (new_eval > old_alpha || ply != 0) {
                         let cur_ply_s_idx: usize = search_data.pv_ply_indices[ply];
                         let child_ply_s_idx: usize = cur_ply_s_idx + root_relative_d;
                         let child_ply_e_idx: usize = child_ply_s_idx + root_relative_d - 1;
@@ -625,22 +629,49 @@ impl Searcher {
             prev_pv[..ordering_pv_len]
                 .copy_from_slice(&search_data.pv[..ordering_pv_len]);
             search_data.pv_ply_indices = get_triang_pv_ply_idx_table(td);
-            let eval = inner(
-                td as i16, 0, td, ALPHA_INIT, BETA_INIT, use_quiescence, true, true, false,
-                &prev_pv, pos, &self.evaluator, search_data, move_gen, zobrist, control, &mut self.tt,
-            );
+
+            let mut delta = ASPIRATION_DELTA;
+            let (mut alpha, mut beta) = (ALPHA_INIT, BETA_INIT);
+            if let Some(score) = search_data.completed_score.filter(|_| td >= ASPIRATION_MIN_DEPTH) {
+                alpha = score.saturating_sub(delta).max(ALPHA_INIT);
+                beta = score.saturating_add(delta);
+            }
+            let mut fail_high_move = NULL_MOVE;
+            let (eval, attempt_start) = loop {
+                search_data.pv[0] = NULL_MOVE;
+                let attempt_start = search_data.positions_searched;
+                let eval = inner(
+                    td as i16, 0, td, alpha, beta, use_quiescence, true, true, false,
+                    &prev_pv, pos, &self.evaluator, search_data, move_gen, zobrist, control, &mut self.tt,
+                );
+                if eval == EVAL_QUIT || (alpha < eval && eval < beta) {
+                    break (eval, attempt_start);
+                }
+                delta = delta.saturating_mul(2);
+                if eval <= alpha {
+                    alpha = eval.saturating_sub(delta).max(ALPHA_INIT);
+                } else {
+                    fail_high_move = search_data.pv[0];
+                    beta = eval.saturating_add(delta);
+                }
+            };
             search_data.cumul_positions_searched += search_data.positions_searched;
             if eval == EVAL_QUIT {
                 search_data.reset_temp_performance_data();
-                if search_data.pv[0] == NULL_MOVE
-                    || (control.hard_limit.is_some() && ordering_pv_len > 0)
-                {
-                    search_data.pv[..td].copy_from_slice(&prev_pv);
+                let prefer_previous_pv = control.hard_limit.is_some() && ordering_pv_len > 0;
+                if prefer_previous_pv || search_data.pv[0] == NULL_MOVE {
+                    if !prefer_previous_pv && fail_high_move != NULL_MOVE {
+                        search_data.pv[0] = fail_high_move;
+                        search_data.pv[1..td].fill(NULL_MOVE);
+                    } else {
+                        search_data.pv[..td].copy_from_slice(&prev_pv);
+                    }
                 }
                 break;
             }
 
             search_data.completed_depth = td;
+            search_data.completed_score = Some(eval);
             pv_len = search_data.pv[..td]
                 .iter()
                 .position(|mov| *mov == NULL_MOVE)
@@ -666,8 +697,9 @@ impl Searcher {
                 } else {
                     best_move_repeats = 0;
                 }
-                let best_move_node_share = search_data.root_best_move_nodes as f64
-                    / search_data.positions_searched as f64;
+                let attempt_nodes = search_data.positions_searched - attempt_start;
+                let best_move_node_share =
+                    search_data.root_best_move_nodes as f64 / attempt_nodes as f64;
                 let score_drop_cp = previous_score
                     .map_or(0, |score| i32::from(score) - i32::from(eval));
                 previous_score = Some(eval);
