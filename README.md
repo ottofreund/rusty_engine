@@ -20,6 +20,11 @@ principal-variation search, and a UCI command-line interface.
 
 - Fixed-depth or timed iterative-deepening negamax with principal variation
   search (PVS) and alpha-beta pruning
+- Aspiration windows from depth 5, centered on the previous completed score
+  and widened on fail-low or fail-high
+- Adaptive clock management with a hard time limit and a soft target that
+  adjusts after each completed depth based on best-move stability, the share
+  of nodes spent on that move, and score drops
 - Cooperative cancellation and UCI diagnostics for depth, selective depth,
   score, node and cutoff counts, and the principal variation
 
@@ -33,6 +38,10 @@ principal-variation search, and a UCI command-line interface.
   to test whether passing the turn still reaches beta
 - Depth-scaled futility pruning for later quiet moves when static evaluation is
   below alpha by at least a margin that grows with remaining depth
+- Razoring when static evaluation falls well below alpha and quiescence search
+  confirms the fail-low
+- Reverse futility pruning at eligible shallow non-PV nodes when static
+  evaluation exceeds beta by a depth-scaled margin
 
 ### Search enhancements and move ordering
 
@@ -52,8 +61,8 @@ principal-variation search, and a UCI command-line interface.
 - A UCI front end for position import, `ucinewgame`, clock-based, fixed-time, or
   fixed-depth search, Hash configuration, `stop`, board display with `d`, and
   `bestmove` output with a principal-variation-derived `ponder` move
-- An `iced` board for player-versus-engine games and FEN loading, with its image
-  and evaluation assets embedded in the binary
+- An `iced` desktop GUI on the `with-gui` branch for player-versus-engine games
+  and FEN loading, with image and evaluation assets embedded in the binary
 
 ## Quick Start
 
@@ -96,8 +105,9 @@ The non-standard `d` command prints the current board. The UCI `Hash` spin optio
 configures the transposition table in MB, with a default of 16 and an accepted
 range of 1–32768.
 
-The desktop GUI is available at the with-gui branch. The GUI supports player-side selection, player-versus-engine play,
-promotion selection, FEN loading, legal-move highlighting, and game-over dialogs.
+To launch the desktop GUI, run `cargo run --release` on the `with-gui` branch.
+It supports player-side and promotion selection, legal-move highlighting, and
+game-over dialogs.
 
 ## Architecture
 
@@ -109,9 +119,10 @@ promotion selection, FEN loading, legal-move highlighting, and game-over dialogs
 - **`game`** provides `Game` for tracked player-versus-engine games and `CpuGame`
   for importing or incrementally synchronizing UCI positions.
 - **`uci`** parses commands, manages UCI options, and runs cancellable searches
-  on a worker thread;
-- **`utils`** provides FEN conversion and Zobrist hashing; `main.rs` currently
-  selects between the UCI and GUI front ends with a source-level flag.
+  on a worker thread.
+- **`utils`** provides FEN conversion and Zobrist hashing.
+- **`main.rs`** starts the UCI front end by default and runs the OpenBench
+  workload when invoked with `bench`.
 
 ## Testing
 
@@ -139,6 +150,6 @@ are printed afterward.
 
 ## Remaining Work
 
-Planned work includes multithreaded search, search extensions, reverse-futility
-pruning, incremental evaluation and richer positional terms, large-page
-allocation for the transposition table, and full UCI pondering with `go ponder` and `ponderhit`.
+Planned work includes multithreaded search, search extensions, incremental
+evaluation and richer positional terms, large-page allocation for the
+transposition table, and full UCI pondering with `go ponder` and `ponderhit`.
