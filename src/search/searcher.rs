@@ -629,17 +629,43 @@ impl Searcher {
             prev_pv[..ordering_pv_len]
                 .copy_from_slice(&search_data.pv[..ordering_pv_len]);
             search_data.pv_ply_indices = get_triang_pv_ply_idx_table(td);
-            let eval = inner(
-                td as i16, 0, td, ALPHA_INIT, BETA_INIT, use_quiescence, true, true, false,
-                &prev_pv, pos, &self.evaluator, search_data, move_gen, zobrist, control, &mut self.tt,
-            );
+
+            let mut delta = ASPIRATION_DELTA;
+            let (mut alpha, mut beta) = (ALPHA_INIT, BETA_INIT);
+            if let Some(score) = search_data.completed_score.filter(|_| td >= ASPIRATION_MIN_DEPTH) {
+                alpha = score.saturating_sub(delta).max(ALPHA_INIT);
+                beta = score.saturating_add(delta);
+            }
+            let mut fail_high_move = NULL_MOVE;
+            let (eval, attempt_start) = loop {
+                search_data.pv[0] = NULL_MOVE;
+                let attempt_start = search_data.positions_searched;
+                let eval = inner(
+                    td as i16, 0, td, alpha, beta, use_quiescence, true, true, false,
+                    &prev_pv, pos, &self.evaluator, search_data, move_gen, zobrist, control, &mut self.tt,
+                );
+                if eval == EVAL_QUIT || (alpha < eval && eval < beta) {
+                    break (eval, attempt_start);
+                }
+                delta = delta.saturating_mul(2);
+                if eval <= alpha {
+                    alpha = eval.saturating_sub(delta).max(ALPHA_INIT);
+                } else {
+                    fail_high_move = search_data.pv[0];
+                    beta = eval.saturating_add(delta);
+                }
+            };
             search_data.cumul_positions_searched += search_data.positions_searched;
             if eval == EVAL_QUIT {
                 search_data.reset_temp_performance_data();
-                if search_data.pv[0] == NULL_MOVE
-                    || (control.hard_limit.is_some() && ordering_pv_len > 0)
-                {
-                    search_data.pv[..td].copy_from_slice(&prev_pv);
+                let prefer_previous_pv = control.hard_limit.is_some() && ordering_pv_len > 0;
+                if prefer_previous_pv || search_data.pv[0] == NULL_MOVE {
+                    if !prefer_previous_pv && fail_high_move != NULL_MOVE {
+                        search_data.pv[0] = fail_high_move;
+                        search_data.pv[1..td].fill(NULL_MOVE);
+                    } else {
+                        search_data.pv[..td].copy_from_slice(&prev_pv);
+                    }
                 }
                 break;
             }
@@ -671,8 +697,9 @@ impl Searcher {
                 } else {
                     best_move_repeats = 0;
                 }
-                let best_move_node_share = search_data.root_best_move_nodes as f64
-                    / search_data.positions_searched as f64;
+                let attempt_nodes = search_data.positions_searched - attempt_start;
+                let best_move_node_share =
+                    search_data.root_best_move_nodes as f64 / attempt_nodes as f64;
                 let score_drop_cp = previous_score
                     .map_or(0, |score| i32::from(score) - i32::from(eval));
                 previous_score = Some(eval);
