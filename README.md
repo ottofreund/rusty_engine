@@ -22,6 +22,11 @@ principal-variation search, a UCI command-line interface, and an
 
 - Fixed-depth or timed iterative-deepening negamax with principal variation
   search (PVS) and alpha-beta pruning
+- Aspiration windows from depth 5, centered on the previous completed score
+  and widened on fail-low or fail-high
+- Adaptive clock management with a hard time limit and a soft target that
+  adjusts after each completed depth based on best-move stability, the share
+  of nodes spent on that move, and score drops
 - Cooperative cancellation and UCI diagnostics for depth, selective depth,
   score, node and cutoff counts, and the principal variation
 
@@ -35,6 +40,10 @@ principal-variation search, a UCI command-line interface, and an
   to test whether passing the turn still reaches beta
 - Depth-scaled futility pruning for later quiet moves when static evaluation is
   below alpha by at least a margin that grows with remaining depth
+- Razoring when static evaluation falls well below alpha and quiescence search
+  confirms the fail-low
+- Reverse futility pruning at eligible shallow non-PV nodes when static
+  evaluation exceeds beta by a depth-scaled margin
 
 ### Search enhancements and move ordering
 
@@ -54,8 +63,8 @@ principal-variation search, a UCI command-line interface, and an
 - A UCI front end for position import, `ucinewgame`, clock-based, fixed-time, or
   fixed-depth search, Hash configuration, `stop`, board display with `d`, and
   `bestmove` output with a principal-variation-derived `ponder` move
-- An `iced` board for player-versus-engine games and FEN loading, with its image
-  and evaluation assets embedded in the binary
+- An `iced` desktop GUI on the `with-gui` branch for player-versus-engine games
+  and FEN loading, with image and evaluation assets embedded in the binary
 
 ## Quick Start
 
@@ -93,8 +102,10 @@ quit
 ```
 
 Supported search modes are `go depth <plies>`, `go movetime <milliseconds>`, or
-clock-based `go` commands using `wtime`, `btime`, `winc`, and `binc`. Positions
-may use `startpos` or a FEN followed by optional UCI moves. `ucinewgame` clears
+clock-based `go` commands using `wtime`, `btime`, `winc`, `binc`, and optional
+`movestogo`. The `Move Overhead` spin option reserves time from the clock and
+defaults to 15 ms in release builds and 65 ms in debug builds. Positions may use
+`startpos` or a FEN followed by optional UCI moves. `ucinewgame` clears
 search state between games, while `stop` cooperatively cancels an active search.
 The non-standard `d` command prints the current board. The UCI `Hash` spin option
 configures the transposition table in MB, with a default of 16 and an accepted
@@ -140,6 +151,6 @@ are printed afterward.
 
 ## Remaining Work
 
-Planned work includes multithreaded search, search extensions, reverse-futility
-pruning, incremental evaluation and richer positional terms, large-page
-allocation for the transposition table, and full UCI pondering with `go ponder` and `ponderhit`.
+Planned work includes multithreaded search, search extensions, incremental
+evaluation and richer positional terms, large-page allocation for the
+transposition table, and full UCI pondering with `go ponder` and `ponderhit`.

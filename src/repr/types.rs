@@ -1,4 +1,4 @@
-pub const VERSION: &str = "1.0";
+pub const VERSION: &str = "2.0";
 
 pub const W_PAWN: u32 = 0;
 pub const W_KNIGHT: u32 = 1;

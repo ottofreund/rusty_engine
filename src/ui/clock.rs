@@ -1,5 +1,5 @@
 use crate::repr::types::{BLACK, WHITE};
-use crate::search::search_config::SearchMode;
+use crate::search::search_config::{SearchMode, SEARCH_RESPONSE_MARGIN};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,13 +112,11 @@ impl Clocks {
 
     pub fn search_mode(&self, turn: u32, now: Instant) -> SearchMode {
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        let inc = millis(self.increment);
-        SearchMode::time_control_with_margin(
-            millis(self.remaining(WHITE, now)),
-            millis(self.remaining(BLACK, now)),
-            inc,
-            inc,
-            turn == WHITE,
+        SearchMode::time_control(
+            millis(self.remaining(turn, now)),
+            millis(self.increment),
+            None,
+            SEARCH_RESPONSE_MARGIN,
         )
     }
 }

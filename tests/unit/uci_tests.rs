@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     game::cpu_game::CpuGame,
-    search::{searcher::MAX_SEARCH_DEPTH, tt::TTCluster},
+    search::{search_config::SEARCH_RESPONSE_MARGIN, searcher::MAX_SEARCH_DEPTH, tt::TTCluster},
 };
 
 const HASH_OPTION_LINE: &str = "option name Hash type spin default 16 min 1 max 32768";
@@ -108,6 +108,24 @@ fn hash_option_is_case_insensitive_and_resizes_in_mb() {
 }
 
 #[test]
+fn move_overhead_is_advertised_and_configurable() {
+    let option = format!(
+        "option name Move Overhead type spin default {SEARCH_RESPONSE_MARGIN} min 0 max 5000"
+    );
+    assert!(uci_identification_lines().contains(&option));
+    let mut cpu_game = Some(Box::new(CpuGame::default()));
+    assert_eq!(
+        cpu_game.as_ref().unwrap().searcher.search_config.move_overhead_ms,
+        SEARCH_RESPONSE_MARGIN,
+    );
+
+    let command = parse_set_option("setoption name move overhead value 40").unwrap();
+    apply_set_option(&mut cpu_game, &command);
+    apply_set_option(&mut cpu_game, &set_option("Move Overhead", Some("-1")));
+    assert_eq!(cpu_game.unwrap().searcher.search_config.move_overhead_ms, 40);
+}
+
+#[test]
 fn invalid_and_unknown_options_leave_hash_unchanged() {
     let mut cpu_game = Some(Box::new(CpuGame::default()));
     let original_cluster_count = cpu_game.as_ref().unwrap().searcher.tt.nof_clusters;
@@ -150,12 +168,21 @@ fn parses_pondered_static_depth() {
 }
 
 #[test]
+fn parses_clock_go_with_moves_to_go() {
+    let command = parse_go("go wtime 10000 btime 5000 winc 100 binc 50 movestogo 5").unwrap();
+
+    assert!(command.is_valid());
+    assert_eq!(command.movestogo, Some(5));
+}
+
+#[test]
 fn rejects_missing_or_invalid_go_values_without_panicking() {
     for line in [
         "go depth",
         "go depth nope",
         "go movetime",
         "go wtime 100 btime",
+        "go wtime 100 btime 100 movestogo",
     ] {
         assert!(parse_command(line).is_none(), "{line} should be invalid");
     }
