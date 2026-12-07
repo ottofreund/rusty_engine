@@ -8,9 +8,11 @@ else
     OUTPUT := $(EXE)
 endif
 
+override RUSTFLAGS += -C target-cpu=native
+export RUSTFLAGS
+
 .PHONY: all clean
 
-all: override export RUSTFLAGS += -C target-cpu=native
 all:
 	$(CC) rustc --release --bin $(BIN) -- --emit link="$(OUTPUT)"
 
