@@ -141,6 +141,7 @@ fn datagen_hashes_book_bytes_with_an_empty_path() {
     );
 
     let manifest = fs::read_to_string(run.join("manifest.txt")).unwrap();
+    assert_eq!(manifest.lines().next(), Some("format=2"));
     let book_digest = manifest
         .lines()
         .find_map(|line| line.strip_prefix("book_1_sha256="));
@@ -149,6 +150,15 @@ fn datagen_hashes_book_bytes_with_an_empty_path() {
         Some("d50d9b0a1af8e53a226ccb29efc3879f8e5453fabd0028be94f9c34c1bbf5900")
     );
     assert!(run.join("positions.txt").is_file());
+    fs::write(
+        run.join("manifest.txt"),
+        manifest.replacen("format=2", "format=1", 1),
+    )
+    .unwrap();
+    failure(
+        datagen(&run, 1, 1, 1, &book).output().unwrap(),
+        "expected format=1, got format=2",
+    );
 }
 
 #[test]
@@ -200,26 +210,31 @@ fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
 }
 
 #[test]
-fn datagen_labels_favor_the_mover_for_both_colors() {
+fn datagen_labels_favor_white_for_both_movers() {
     let dir = TestDir::new();
     let book = dir.0.join("rook.epd");
     fs::write(&book, format!("{ROOK} w - - 0 1\n")).unwrap();
     let run = dir.0.join("run");
     success(datagen(&run, 1, 1, 1, &book).output().unwrap());
     let rows = fs::read_to_string(run.join("positions.txt")).unwrap();
+    let game = fs::read_to_string(run.join("games/0.txt")).unwrap();
+    let results: HashSet<_> = game
+        .lines()
+        .skip(1)
+        .map(|row| row.rsplit_once(" | ").unwrap().1)
+        .collect();
+    assert_eq!(results.len(), 1);
     let mut colors = HashSet::new();
     for line in rows.lines() {
-        let (fen, score) = line.split_once(" | ").unwrap();
+        let (labels, result) = line.rsplit_once(" | ").unwrap();
+        assert!(results.contains(result) && matches!(result, "0.0" | "0.5" | "1.0"));
+        let (fen, score) = labels.split_once(" | ").unwrap();
         let fields = fen.split_whitespace().collect::<Vec<_>>();
         let score = score.parse::<i16>().unwrap();
         assert_eq!(fields.len(), 6);
         if fields[0].contains('R') && score != 0 {
             colors.insert(fields[1]);
-            if fields[1] == "w" {
-                assert!(score > 0, "{line}");
-            } else {
-                assert!(score < 0, "{line}");
-            }
+            assert!(score > 0, "{line}");
         }
     }
     assert_eq!(colors, HashSet::from(["w", "b"]));
@@ -257,19 +272,21 @@ fn datagen_rebuilds_publication_after_a_malformed_game() {
     let output = run.join("positions.txt");
     let previous = fs::read(&output).unwrap();
     let scratch = run.join(".publish");
-    fs::write(
-        &input,
-        format!("start {START}\n{START} | 10\n{START} | invalid\n"),
-    )
-    .unwrap();
-    failure(rerun(), "0.txt: invalid completed game file");
-    assert_eq!(fs::read(&output).unwrap(), previous);
-    assert!(!scratch.exists());
+    for labels in ["invalid | 1.0", "10", "10 | 0.1", "10 | 0.5 | 1.0"] {
+        fs::write(
+            &input,
+            format!("start {START}\n{START} | 10 | 1.0\n{START} | {labels}\n"),
+        )
+        .unwrap();
+        failure(rerun(), "0.txt: invalid completed game file");
+        assert_eq!(fs::read(&output).unwrap(), previous);
+        assert!(!scratch.exists());
+    }
 
     fs::create_dir(&scratch).unwrap();
     fs::write(scratch.join("0-0.run"), "stale run").unwrap();
     fs::write(scratch.join("positions.tmp"), "stale output").unwrap();
-    let game = format!("start {START}\n{START} | 10\n");
+    let game = format!("start {START}\n{START} | 10 | 1.0\n");
     fs::write(&input, &game).unwrap();
     let retry = rerun();
     assert!(String::from_utf8_lossy(&retry.stderr)
@@ -278,7 +295,7 @@ fn datagen_rebuilds_publication_after_a_malformed_game() {
     assert_eq!(fs::read_to_string(input).unwrap(), game);
     assert_eq!(
         fs::read_to_string(output).unwrap(),
-        format!("{START} | 10\n")
+        format!("{START} | 10 | 1.0\n")
     );
     assert!(!scratch.exists());
 }

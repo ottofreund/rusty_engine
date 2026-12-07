@@ -1,7 +1,7 @@
 ## Generate training positions
 
 ```sh
-cargo run --release -- datagen --run-dir .data/nnue-pilot --games 1000 --depth 6 \
+cargo run --release -- datagen --run-dir .data/nnue-pilot-v2 --games 1000 --depth 6 \
   --workers 4 --seed 1 --book /path/to/8moves_v3.epd --book /path/to/Pohl.epd
 ```
 
@@ -16,15 +16,22 @@ fresh budget of N nodes (a positive integer), including quiescence nodes and
 aspiration-window retries. The engine finishes the iteration that reaches the
 budget and uses its move and score, so the final count can exceed N.
 
-The run directory holds `manifest.txt` and one file per finished game in
+Start format 2 in a fresh run directory. The run directory holds
+`manifest.txt` and one file per finished game in
 `games/`. After Ctrl+C or SIGTERM, rerun the command with the same engine binary,
 book contents and order, seed, search limit, and game count. You can change
 `--workers` when you resume. Keep the same binary until the run finishes because
 its SHA-256 is part of the manifest.
 
-The completed run publishes deduplicated `FEN | score` rows to
-`.data/nnue-pilot/positions.txt`. For each placement and side to move, the
-earliest row in game ID and file order supplies the FEN and score. A seeded
+Each game file begins with its start FEN, followed by `FEN | eval | result`
+rows. Positive centipawn evals favor White. Every row carries the game's
+result from White's perspective (`1.0` for a win, `0.5` for a draw, `0.0`
+for a loss). Checkmate on the 200th self-play ply counts as a win for the
+mating side. Games still in progress at that limit count as draws.
+
+The completed run publishes deduplicated rows to
+`.data/nnue-pilot-v2/positions.txt`. For each placement and side to move, the
+earliest row in game ID and file order supplies the FEN, eval, and result. A seeded
 SHA-256 sort gives the rows a reproducible shuffled order for the same seed
 and completed games.
 

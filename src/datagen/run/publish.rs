@@ -11,8 +11,8 @@ use super::{atomic_write_from, disk_error, game_path};
 
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MERGE_FAN_IN: usize = 32;
-// Includes the longest generated FEN, score or start prefix, and CRLF.
-const MAX_LINE_BYTES: usize = 128;
+// Includes the longest generated FEN, score and result or start prefix, and CRLF.
+const MAX_LINE_BYTES: usize = 134;
 const INVALID_GAME: &str = "invalid completed game file";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -157,9 +157,13 @@ fn read_game(
     emit(Kind::Start, &start[..end], end)?;
 
     while read_line(&mut reader, &mut line).map_err(|error| disk_error(path, error))? {
-        let (fen, score) = line.split_once(" | ").ok_or_else(corrupt)?;
+        let (fen, labels) = line.split_once(" | ").ok_or_else(corrupt)?;
+        let (score, result) = labels.split_once(" | ").ok_or_else(corrupt)?;
         let (end, _) = fen_key_ends(fen).ok_or_else(corrupt)?;
         score.parse::<i16>().map_err(|_| corrupt())?;
+        if !matches!(result, "0.0" | "0.5" | "1.0") {
+            return Err(corrupt());
+        }
         emit(Kind::Row, &line, end)?;
     }
     Ok(())
@@ -374,23 +378,23 @@ mod tests {
         let output = dir.0.join("positions.txt");
         let placement = "r3k2r/8/8/8/8/8/8/R3K2R";
         let start = format!("{placement} w KQkq -");
-        let white = format!("{start} 0 1 | 11");
-        let black = format!("{placement} b KQkq - 4 8 | -10");
-        let other = "4k3/8/8/8/8/8/R7/4K3 b - - 0 2 | 9";
+        let white = format!("{start} 0 1 | 11 | 1.0");
+        let black = format!("{placement} b KQkq - 4 8 | -10 | 1.0");
+        let other = "4k3/8/8/8/8/8/R7/4K3 b - - 0 2 | 9 | 0.5";
 
         fs::write(
             game_path(games, 2),
-            format!("start {placement} w - - 0 1\n{placement} b - - 6 8 | 99\n"),
+            format!("start {placement} w - - 0 1\n{placement} b - - 6 8 | 99 | 0.0\n"),
         )
         .unwrap();
         fs::write(
             game_path(games, 1),
-            format!("start {start} 9 44\n{placement} w KQ - 6 3 | 50\n{other}\n"),
+            format!("start {start} 9 44\n{placement} w KQ - 6 3 | 50 | 0.5\n{other}\n"),
         )
         .unwrap();
         fs::write(
             game_path(games, 0),
-            format!("start {start} 0 1\n{white}\n{placement} w - - 15 21 | -999\n{black}\n"),
+            format!("start {start} 0 1\n{white}\n{placement} w - - 15 21 | -999 | 1.0\n{black}\n"),
         )
         .unwrap();
 

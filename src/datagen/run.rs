@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 mod publish;
 
 use super::openings::{self, Opening, Pool, Sampler};
-use crate::repr::{_move, move_gen::MoveGen, position::Position, types::VERSION};
+use crate::repr::{
+    _move,
+    move_gen::MoveGen,
+    position::Position,
+    types::{VERSION, WHITE},
+};
 use crate::search::{
     search_config::{SearchConfig, SearchMode},
     searcher::{Searcher, MAX_SEARCH_DEPTH},
@@ -194,7 +199,7 @@ fn run_worker(
         let Some((id, opening)) = job else {
             return Ok(());
         };
-        let Some(game) = play_game(opening, &mut searcher, move_gen, zobrist, stop)
+        let Some(game) = play_game(opening, &mut searcher, move_gen, zobrist, stop, MAX_PLIES)
             .map_err(|error| format!("Game {id}: {error}"))?
         else {
             return Ok(());
@@ -237,6 +242,7 @@ impl GameQueue {
 struct Game {
     start: String,
     rows: Vec<(String, i16)>,
+    result: &'static str,
 }
 
 fn play_game(
@@ -245,17 +251,16 @@ fn play_game(
     move_gen: &MoveGen,
     zobrist: &Zobrist,
     stop: &Arc<AtomicBool>,
+    max_plies: usize,
 ) -> Result<Option<Game>, String> {
-    let mut game = Game {
-        start: opening.fen(),
-        rows: Vec::new(),
-    };
+    let start = opening.fen();
+    let mut rows = Vec::new();
     searcher.tt.clear();
     searcher.import_position(
         &opening.position,
         Some(std::mem::take(&mut opening.history)),
     );
-    for _ in 0..MAX_PLIES {
+    for _ in 0..max_plies {
         if openings::is_terminal(&opening.position)
             || searcher.search_data[0].in_three_fold(&opening.position)
         {
@@ -296,17 +301,40 @@ fn play_game(
                 ));
             }
         }
-        if score.abs() < MATE_BOUND
-            && opening.position.board.nof_checkers == 0
-            && !_move::is_eating(legal_move)
-            && !_move::is_promotion(legal_move)
-        {
-            game.rows.push((opening.fen(), score));
+        if let Some(row) = training_row(&opening, legal_move, score) {
+            rows.push(row);
         }
         opening.play(legal_move, move_gen, zobrist);
         searcher.sync_new_move(&opening.position, Some(legal_move));
     }
-    Ok(Some(game))
+    let pos = &opening.position;
+    let result = if pos.in_checkmate() {
+        if pos.board.turn == WHITE {
+            "0.0"
+        } else {
+            "1.0"
+        }
+    } else {
+        "0.5"
+    };
+    Ok(Some(Game {
+        start,
+        rows,
+        result,
+    }))
+}
+
+fn training_row(opening: &Opening, legal_move: u32, score: i16) -> Option<(String, i16)> {
+    let board = &opening.position.board;
+    if score.abs() >= MATE_BOUND
+        || board.nof_checkers != 0
+        || _move::is_eating(legal_move)
+        || _move::is_promotion(legal_move)
+    {
+        return None;
+    }
+    let white_score = if board.turn == WHITE { score } else { -score };
+    Some((opening.fen(), white_score))
 }
 
 fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, String), String> {
@@ -314,7 +342,7 @@ fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, Stri
         std::env::current_exe().map_err(|err| format!("Could not locate engine: {err}"))?;
     let build = checksum(&fs::read(&binary).map_err(|error| disk_error(&binary, error))?);
     let mut manifest = [
-        "format=1".to_owned(),
+        "format=2".to_owned(),
         format!("engine_version={VERSION}"),
         format!("engine_sha256={build}"),
         format!("games={}", settings.games),
@@ -455,7 +483,7 @@ fn commit_game(dir: &Path, id: usize, game: &Game) -> Result<(), String> {
     atomic_write(&game_path(dir, id), |output| {
         writeln!(output, "start {}", game.start)?;
         for (fen, score) in &game.rows {
-            writeln!(output, "{fen} | {score}")?;
+            writeln!(output, "{fen} | {score} | {}", game.result)?;
         }
         Ok(())
     })
@@ -493,4 +521,76 @@ fn atomic_write_from(
 
 fn disk_error(path: &Path, error: impl std::fmt::Display) -> String {
     format!("{}: {error}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_result_uses_the_board_after_the_last_allowed_ply() {
+        let move_gen = MoveGen::init();
+        let zobrist = Zobrist::default();
+        let mut searcher = Searcher::from(&Position::default(&move_gen, &zobrist), false);
+        searcher.search_config = SearchConfig::with_d(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let rook = "4k3/8/8/8/8/8/R7/4K3 w - - 0 1";
+        for (name, fen, repeated, expects_move, result) in [
+            (
+                "white_mates_on_last_ply",
+                "7k/8/5KQ1/8/8/8/8/8 w - - 0 1",
+                false,
+                true,
+                "1.0",
+            ),
+            (
+                "black_mates_on_last_ply",
+                "8/8/8/8/8/5kq1/8/7K b - - 0 1",
+                false,
+                true,
+                "0.0",
+            ),
+            ("ongoing_at_cap", rook, false, true, "0.5"),
+            (
+                "stalemate_before_search",
+                "7k/5K2/6Q1/8/8/8/8/8 b - - 0 1",
+                false,
+                false,
+                "0.5",
+            ),
+            (
+                "fifty_move_draw",
+                "4k3/8/8/8/8/8/R7/4K3 w - - 100 1",
+                false,
+                false,
+                "0.5",
+            ),
+            (
+                "insufficient_material",
+                "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+                false,
+                false,
+                "0.5",
+            ),
+            ("threefold_before_search", rook, true, false, "0.5"),
+        ] {
+            let position = Position::from(fen, &move_gen, &zobrist).unwrap();
+            let hash = position.zhash;
+            let history = if repeated {
+                vec![hash, !hash, hash, !hash, hash]
+            } else {
+                vec![hash]
+            };
+            let opening = Opening {
+                position,
+                fullmove: 1,
+                history,
+            };
+            let game = play_game(opening, &mut searcher, &move_gen, &zobrist, &stop, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(game.result, result, "{name}");
+            assert_eq!(searcher.positions[0].zhash != hash, expects_move, "{name}");
+        }
+    }
 }
