@@ -7,12 +7,18 @@ cargo run --release -- datagen --run-dir .data/nnue-pilot --games 1000 --depth 6
 
 Datagen takes standard-chess FEN or EPD books. Omit `--book` to sample from the
 initial position. The opening pool is deduplicated and shuffled before sampling.
-Each start gets two random legal plies before fixed-depth self-play begins.
+Each start gets two random legal plies before self-play begins.
 Search scores come from the NNUE embedded in the engine binary.
+
+Self-play defaults to depth 6. Choose one search limit with `--depth D` or
+`--soft-nodes N`. With a soft-node limit, each move starts at depth 1 with a
+fresh budget of N nodes (a positive integer), including quiescence nodes and
+aspiration-window retries. The engine finishes the iteration that reaches the
+budget and uses its move and score, so the final count can exceed N.
 
 The run directory holds `manifest.txt` and one file per finished game in
 `games/`. After Ctrl+C or SIGTERM, rerun the command with the same engine binary,
-book contents and order, seed, depth, and game count. You can change
+book contents and order, seed, search limit, and game count. You can change
 `--workers` when you resume. Keep the same binary until the run finishes because
 its SHA-256 is part of the manifest.
 

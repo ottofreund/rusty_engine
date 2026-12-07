@@ -539,6 +539,67 @@ fn interrupted_timed_depth_keeps_completed_pv() {
 }
 
 #[test]
+fn soft_nodes_returns_the_iteration_that_reaches_the_budget() {
+    let engine = TestEngine::new();
+    let start = engine.position(DEFAULT_FEN);
+    let search = |mode| {
+        let mut searcher = Searcher::from(&start, MULTITHREADED);
+        searcher.search_config.search_mode = mode;
+        searcher.start_search(&engine.move_gen, &engine.zobrist, None);
+        let data = &searcher.search_data[0];
+        (
+            data.completed_depth,
+            data.cumul_positions_searched,
+            searcher.collect_best_move().unwrap(),
+            data.completed_score().unwrap(),
+        )
+    };
+    let one = search(SearchMode::StaticDepth(1));
+    let two = search(SearchMode::StaticDepth(2));
+    let depth_one_nodes = one.1;
+    assert!(two.1 > depth_one_nodes);
+    for (budget, expected) in [(1, one), (depth_one_nodes, one), (depth_one_nodes + 1, two)] {
+        assert_eq!(search(SearchMode::SoftNodes(budget)), expected);
+    }
+}
+
+#[test]
+fn soft_nodes_restarts_at_depth_one_after_playing_the_best_move() {
+    let engine = TestEngine::new();
+    let mut searcher = search_static_depth(&engine, DEFAULT_FEN, 4, true);
+    let mut pos = engine.position(DEFAULT_FEN);
+    let mov = searcher.collect_best_move().unwrap();
+    engine.make_search_move(&mut pos, mov);
+    searcher.sync_new_move(&pos, Some(mov));
+    assert!(searcher.search_data[0].completed_depth > 0);
+
+    searcher.search_config.search_mode = SearchMode::SoftNodes(1);
+    searcher.start_search(&engine.move_gen, &engine.zobrist, None);
+
+    assert_eq!(searcher.search_data[0].completed_depth, 1);
+    assert_legal_pv(&engine, &pos, &[searcher.collect_best_move().unwrap()]);
+    assert!(searcher.search_data[0].completed_score().is_some());
+}
+
+#[test]
+fn soft_nodes_gives_each_self_play_move_a_fresh_budget() {
+    let engine = TestEngine::new();
+    let reply_nodes = |mode| {
+        let mut searcher = search_static_depth(&engine, DEFAULT_FEN, 1, true);
+        let mut pos = engine.position(DEFAULT_FEN);
+        let mov = searcher.collect_best_move().unwrap();
+        engine.make_search_move(&mut pos, mov);
+        searcher.sync_new_move(&pos, Some(mov));
+        let before = searcher.search_data[0].cumul_positions_searched;
+        searcher.search_config.search_mode = mode;
+        searcher.start_search(&engine.move_gen, &engine.zobrist, None);
+        searcher.search_data[0].cumul_positions_searched - before
+    };
+    let budget = reply_nodes(SearchMode::StaticDepth(1)) + 1;
+    assert!(reply_nodes(SearchMode::SoftNodes(budget)) >= budget);
+}
+
+#[test]
 fn clock_search_respects_zero_soft_and_hard_budgets() {
     let engine = TestEngine::new();
     let start = engine.position(DEFAULT_FEN);

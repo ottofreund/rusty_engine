@@ -152,6 +152,54 @@ fn datagen_hashes_book_bytes_with_an_empty_path() {
 }
 
 #[test]
+fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
+    let dir = TestDir::new();
+    let book = dir.0.join("rook.epd");
+    fs::write(&book, format!("{ROOK} w - - 0 1\n")).unwrap();
+    let run = dir.0.join("run");
+    let generate = |flags: &[&str]| {
+        Command::new(ENGINE)
+            .args(["datagen", "--run-dir"])
+            .arg(&run)
+            .args(["--games", "1", "--workers", "1", "--book"])
+            .arg(&book)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    failure(generate(&["--soft-nodes", "0"]), "Invalid --soft-nodes");
+    failure(
+        generate(&["--soft-nodes", "1", "--depth", "1"]),
+        "mutually exclusive",
+    );
+    failure(
+        generate(&["--depth", "1", "--soft-nodes", "1"]),
+        "mutually exclusive",
+    );
+
+    success(generate(&["--soft-nodes", "1"]));
+    let manifest = fs::read_to_string(run.join("manifest.txt")).unwrap();
+    assert!(manifest.lines().any(|line| line == "soft_nodes=1"));
+    let positions = fs::read(run.join("positions.txt")).unwrap();
+    assert!(!positions.is_empty());
+    let reference = dir.0.join("reference");
+    success(datagen(&reference, 1, 1, 1, &book).output().unwrap());
+    assert_eq!(
+        positions,
+        fs::read(reference.join("positions.txt")).unwrap()
+    );
+
+    let resume = generate(&["--soft-nodes", "1"]);
+    assert!(String::from_utf8_lossy(&resume.stderr).contains("1/1 games already complete"));
+    success(resume);
+    failure(
+        generate(&["--soft-nodes", "2"]),
+        "expected soft_nodes=1, got soft_nodes=2",
+    );
+    failure(generate(&[]), "expected soft_nodes=1, got depth=6");
+}
+
+#[test]
 fn datagen_labels_favor_the_mover_for_both_colors() {
     let dir = TestDir::new();
     let book = dir.0.join("rook.epd");

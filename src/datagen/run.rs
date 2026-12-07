@@ -23,12 +23,12 @@ use crate::utils::zobrist::Zobrist;
 
 const MAX_PLIES: usize = 200;
 pub(super) const USAGE: &str =
-    "Usage: rusty_engine datagen --run-dir DIR [--games 1000] [--depth 6] [--workers 4] [--seed 1] [--book FILE ...]";
+    "Usage: rusty_engine datagen --run-dir DIR [--games 1000] [--depth 6 | --soft-nodes N] [--workers 4] [--seed 1] [--book FILE ...]";
 
 pub(super) struct Settings {
     dir: PathBuf,
     games: usize,
-    depth: usize,
+    search_mode: SearchMode,
     workers: usize,
     seed: u64,
     books: Vec<PathBuf>,
@@ -37,7 +37,8 @@ pub(super) struct Settings {
 impl Settings {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut dir = None;
-        let (mut games, mut depth, mut workers, mut seed) = (1000, 6, 4, 1);
+        let (mut games, mut workers, mut seed) = (1000, 4, 1);
+        let mut search_mode = SearchMode::StaticDepth(6);
         let mut books = Vec::new();
         let mut flags = HashSet::new();
         while let Some(flag) = args.next() {
@@ -54,22 +55,36 @@ impl Settings {
             match flag.as_str() {
                 "--run-dir" => dir = Some(PathBuf::from(value)),
                 "--games" => games = value.parse().map_err(|_| invalid())?,
-                "--depth" => depth = value.parse().map_err(|_| invalid())?,
+                "--depth" => {
+                    let depth = value.parse().map_err(|_| invalid())?;
+                    if !(1..=MAX_SEARCH_DEPTH).contains(&depth) {
+                        return Err(format!("Depth must be between 1 and {MAX_SEARCH_DEPTH}"));
+                    }
+                    search_mode = SearchMode::StaticDepth(depth);
+                }
+                "--soft-nodes" => {
+                    let nodes = value.parse().map_err(|_| invalid())?;
+                    if nodes == 0 {
+                        return Err(invalid());
+                    }
+                    search_mode = SearchMode::SoftNodes(nodes);
+                }
                 "--workers" => workers = value.parse().map_err(|_| invalid())?,
                 "--seed" => seed = value.parse().map_err(|_| invalid())?,
                 "--book" => books.push(PathBuf::from(value)),
                 _ => return Err(format!("Unknown datagen option {flag}\n{USAGE}")),
             }
         }
-        if games == 0 || workers == 0 || !(1..=MAX_SEARCH_DEPTH).contains(&depth) {
-            return Err(format!(
-                "Games and workers must be positive and depth must be between 1 and {MAX_SEARCH_DEPTH}"
-            ));
+        if flags.contains("--depth") && flags.contains("--soft-nodes") {
+            return Err("--depth and --soft-nodes are mutually exclusive".into());
+        }
+        if games == 0 || workers == 0 {
+            return Err("Games and workers must be positive".into());
         }
         Ok(Some(Self {
             dir: dir.ok_or_else(|| format!("Missing --run-dir\n{USAGE}"))?,
             games,
-            depth,
+            search_mode,
             workers,
             seed,
             books,
@@ -167,8 +182,9 @@ fn run_worker(
 ) -> Result<(), String> {
     let mut searcher = Searcher::from(&Position::default(move_gen, zobrist), false);
     searcher.search_config = SearchConfig {
+        search_mode: settings.search_mode,
         log_uci_diagnostics: false,
-        ..SearchConfig::with_d(settings.depth)
+        ..SearchConfig::default()
     };
     loop {
         let job = queue
@@ -230,9 +246,6 @@ fn play_game(
     zobrist: &Zobrist,
     stop: &Arc<AtomicBool>,
 ) -> Result<Option<Game>, String> {
-    let SearchMode::StaticDepth(depth) = searcher.search_config.search_mode else {
-        return Err("Invalid datagen search mode".into());
-    };
     let mut game = Game {
         start: opening.fen(),
         rows: Vec::new(),
@@ -275,11 +288,13 @@ fn play_game(
                 opening.fen()
             ));
         };
-        if data.completed_depth != depth {
-            return Err(format!(
-                "Search stopped at depth {} of {depth}",
-                data.completed_depth
-            ));
+        if let SearchMode::StaticDepth(depth) = searcher.search_config.search_mode {
+            if data.completed_depth != depth {
+                return Err(format!(
+                    "Search stopped at depth {} of {depth}",
+                    data.completed_depth
+                ));
+            }
         }
         if score.abs() < MATE_BOUND
             && opening.position.board.nof_checkers == 0
@@ -303,7 +318,11 @@ fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, Stri
         format!("engine_version={VERSION}"),
         format!("engine_sha256={build}"),
         format!("games={}", settings.games),
-        format!("depth={}", settings.depth),
+        match settings.search_mode {
+            SearchMode::StaticDepth(depth) => format!("depth={depth}"),
+            SearchMode::SoftNodes(nodes) => format!("soft_nodes={nodes}"),
+            _ => return Err("Invalid datagen search mode".into()),
+        },
         format!("seed={}", settings.seed),
         format!("random_plies={}", openings::RANDOM_PLIES),
         format!("minimum_opening_attempts={}", openings::MIN_ATTEMPTS),

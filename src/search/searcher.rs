@@ -243,6 +243,7 @@ impl Searcher {
                 );
                 (d, None, None)
             }
+            SearchMode::SoftNodes(_) => (MAX_SEARCH_DEPTH, None, None),
             SearchMode::StaticTime(t) => (MAX_SEARCH_DEPTH, None, Some(t)),
             SearchMode::Clock { soft_ms, hard_ms } => {
                 (MAX_SEARCH_DEPTH, Some(soft_ms), Some(hard_ms))
@@ -634,9 +635,15 @@ impl Searcher {
         let pos: &mut Position = &mut self.positions[idx];
         let mut nnue = Nnue::embedded(&pos.board);
         let search_data: &mut SearchData = &mut self.search_data[idx];
+        let nodes_at_search_start = search_data.cumul_positions_searched;
         let mut previous_score: Option<i16> = None;
         let mut best_move_repeats = 0;
-        for td in (search_data.completed_depth + 1)..=target_depth {
+        let start_depth = match self.search_config.search_mode {
+            // Each search gets a fresh node budget, checked after each completed iteration.
+            SearchMode::SoftNodes(_) => 1,
+            _ => search_data.completed_depth + 1,
+        };
+        for td in start_depth..=target_depth {
             if control.time_expired() || (control.soft_target.is_some() && control.stop_requested()) {
                 break;
             }
@@ -733,6 +740,8 @@ impl Searcher {
                 should_start_next_depth(
                     now - search_start, now - depth_start, soft_target, hard_limit,
                 )
+            } else if let SearchMode::SoftNodes(budget) = self.search_config.search_mode {
+                search_data.cumul_positions_searched - nodes_at_search_start < budget
             } else {
                 true
             };
