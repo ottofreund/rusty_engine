@@ -1,14 +1,30 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "nnue"))
 from train import HL_SIZE, INPUT_SIZE, batches, build_model, export, features
 
 
 WHITE_FEN = "4k3/8/3p4/8/2N5/8/8/4K3 w - - 0 1"
 BLACK_FEN = WHITE_FEN.replace(" w ", " b ")
+
+
+def fixture_model():
+    model = build_model(0.01)
+    weights = np.zeros((INPUT_SIZE, HL_SIZE), dtype=np.float32)
+    biases = np.zeros(HL_SIZE, dtype=np.float32)
+    output_weights = np.zeros((2 * HL_SIZE, 1), dtype=np.float32)
+    weights[90, 0] = 0.5
+    biases[0] = 0.25
+    output_weights[0, 0] = 0.25
+    output_weights[HL_SIZE, 0] = -0.5
+    model.get_layer("hidden").set_weights([weights, biases])
+    model.get_layer("score").set_weights([output_weights, np.array([0.125])])
+    return model
 
 
 class TrainerTests(unittest.TestCase):
@@ -19,16 +35,7 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(features(BLACK_FEN), (black, white))
 
     def test_training_and_quantized_export(self):
-        model = build_model(0.01)
-        weights = np.zeros((INPUT_SIZE, HL_SIZE), dtype=np.float32)
-        biases = np.zeros(HL_SIZE, dtype=np.float32)
-        output_weights = np.zeros((2 * HL_SIZE, 1), dtype=np.float32)
-        weights[90, 0] = 0.5
-        biases[0] = 0.25
-        output_weights[0, 0] = 0.25
-        output_weights[HL_SIZE, 0] = -0.5
-        model.get_layer("hidden").set_weights([weights, biases])
-        model.get_layer("score").set_weights([output_weights, np.array([0.125])])
+        model = fixture_model()
 
         with tempfile.TemporaryDirectory() as directory:
             dataset = Path(directory) / "positions.txt"

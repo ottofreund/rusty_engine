@@ -19,7 +19,7 @@ The trainer streams mini-batches in file order, uses Keras to minimize mean
 squared error, and reports training RMSE in centipawns each epoch. Pass `--help`
 to see the batch size and learning rate options.
 
-The output is a sequence of little-endian signed 32-bit integers in
+The 789,508-byte output contains little-endian signed 32-bit integers in
 `Nnue::new` parameter order.
 
 | Parameters | Count | Layout |
@@ -29,6 +29,24 @@ The output is a sequence of little-endian signed 32-bit integers in
 | Output weights | 512 | 256 mover lanes followed by 256 opponent lanes |
 | Output bias | 1 | Scalar |
 
-Decode each word with `i32::from_le_bytes` and pass the four parameter groups
-and the starting `Board` to `Nnue::new`. The trainer applies the Rust inference
-scales before writing the file.
+Pass the exported bytes and starting `Board` to `Nnue::from_bytes`.
+
+```rust
+use rusty_engine::nnue::nnue::Nnue;
+
+let bytes = std::fs::read("network.nnue")?;
+let network = Nnue::from_bytes(&bytes, board)?;
+```
+
+`Nnue::from_bytes` validates the file length and accumulator bounds. The trainer
+applies the Rust inference scales before writing the file. `Nnue::new` accepts
+the four parameter groups directly. Search and datagen use the handcrafted
+evaluator.
+
+The trainer tests and exporter parity test require TensorFlow in `python3`.
+Run both from the repository root.
+
+```sh
+python3 -B tests/test_train.py
+cargo test --lib python_export_matches_rust_inference -- --ignored --test-threads=1
+```
