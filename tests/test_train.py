@@ -60,6 +60,27 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(packed[biases_end], round(float(output_weights[0, 0]) * 400 * 64))
         self.assertEqual(packed[-1], round(float(output_bias[0]) * 400 * 256 * 64))
 
+    def test_result_rows_match_legacy_targets_for_both_movers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "positions.txt"
+            for fen, mover_score in [(WHITE_FEN, 100), (BLACK_FEN, -100)]:
+                rows = [f"{fen} | {mover_score}"] + [
+                    f"{fen} | 100 | {result}" for result in ("0.0", "0.5", "1.0")
+                ]
+                dataset.write_text("\n".join(rows))
+                [(inputs, targets)] = batches(dataset, len(rows))
+                for i in range(1, len(rows)):
+                    np.testing.assert_array_equal(inputs[i], inputs[0])
+                    np.testing.assert_array_equal(targets[i], targets[0])
+
+    def test_invalid_result_identifies_the_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "positions.txt"
+            for result in ("", "0.1", "nan", "0.5 | 1.0"):
+                dataset.write_text(f"\n{BLACK_FEN} | 100 | {result}\n")
+                with self.assertRaisesRegex(ValueError, "positions.txt:2:.*game result"):
+                    list(batches(dataset, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

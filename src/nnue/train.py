@@ -1,4 +1,4 @@
-"""Train the NNUE from FENs labeled in mover-relative centipawns."""
+"""Train the NNUE from FENs labeled with centipawn evaluations."""
 
 import argparse
 import math
@@ -72,9 +72,19 @@ def batches(dataset, batch_size):
             if not row.strip():
                 continue
             try:
-                fen, score = row.split("|")
+                fields = row.split("|")
+                fen = fields[0]
                 mover, opponent = features(fen)
-                target = float(score) / SCORE_SCALE
+                if len(fields) == 2:
+                    mover_eval = float(fields[1])
+                elif len(fields) == 3:
+                    white_eval = float(fields[1])
+                    if fields[2].strip() not in ("0.0", "0.5", "1.0"):
+                        raise ValueError("expected one game result (0.0, 0.5 or 1.0)")
+                    mover_eval = -white_eval if fen.split(maxsplit=2)[1] == "b" else white_eval
+                else:
+                    raise ValueError("expected FEN | mover eval or FEN | white eval | game result")
+                target = mover_eval / SCORE_SCALE
                 if not math.isfinite(target) or abs(target) > max_target:
                     raise ValueError("score must be finite and representable")
             except ValueError as error:
@@ -116,7 +126,7 @@ def export(model, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", type=Path, help="text file with FEN | score rows")
+    parser.add_argument("dataset", type=Path, help="FEN | white eval | result or legacy FEN | mover eval")
     parser.add_argument("output", type=Path, help="path for the quantized weights")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)

@@ -5,13 +5,16 @@
 
 Install TensorFlow with `python3 -m pip install tensorflow`.
 
-Prepare a shuffled text file with one FEN and one centipawn score per line,
-separated by `|`. Positive scores favor the side to move. Use numeric evaluations
-and omit mate scores. The trainer reads piece placement and side to move from the FEN.
+Prepare a shuffled text file with one `FEN | eval | result` row per position.
+Positive centipawn evals favor White. The trainer validates the result
+(`1.0` for a White win, `0.5` for a draw, `0.0` for a Black win) and
+converts the eval to the mover's perspective for the training target.
+Legacy two-column `FEN | eval` rows already use mover-relative scores.
+Use numeric evaluations and omit mate scores.
 
 ```text
-4k3/8/8/8/2N5/8/8/4K3 w - - 0 1 | 310
-4k3/8/8/8/2N5/8/8/4K3 b - - 0 1 | -310
+4k3/8/8/8/2N5/8/8/4K3 w - - 0 1 | 310 | 0.5
+4k3/8/8/8/2N5/8/8/4K3 b - - 0 1 | 310 | 0.5
 ```
 
 ```sh
