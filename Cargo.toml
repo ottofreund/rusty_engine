@@ -5,4 +5,9 @@ edition = "2021"
 
 [dependencies]
 rand = "0.9.2"
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook-registry = "1"

@@ -1,0 +1,477 @@
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+
+mod publish;
+
+use super::openings::{self, Opening, Pool, Sampler};
+use crate::repr::{_move, move_gen::MoveGen, position::Position, types::VERSION};
+use crate::search::{
+    eval::MATE_BOUND,
+    search_config::{SearchConfig, SearchMode},
+    searcher::{Searcher, MAX_SEARCH_DEPTH},
+    tt::DEFAULT_TT_SIZE_MB,
+};
+use crate::utils::zobrist::Zobrist;
+
+const MAX_PLIES: usize = 200;
+pub(super) const USAGE: &str =
+    "Usage: rusty_engine datagen --run-dir DIR [--games 1000] [--depth 6] [--workers 4] [--seed 1] [--book FILE ...]";
+
+pub(super) struct Settings {
+    dir: PathBuf,
+    games: usize,
+    depth: usize,
+    workers: usize,
+    seed: u64,
+    books: Vec<PathBuf>,
+}
+
+impl Settings {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
+        let mut dir = None;
+        let (mut games, mut depth, mut workers, mut seed) = (1000, 6, 4, 1);
+        let mut books = Vec::new();
+        let mut flags = HashSet::new();
+        while let Some(flag) = args.next() {
+            if flag == "--help" || flag == "-h" {
+                return Ok(None);
+            }
+            if flag != "--book" && !flags.insert(flag.clone()) {
+                return Err(format!("Repeated datagen option {flag}"));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| format!("Missing value for {flag}\n{USAGE}"))?;
+            let invalid = || format!("Invalid {flag} value: {value}");
+            match flag.as_str() {
+                "--run-dir" => dir = Some(PathBuf::from(value)),
+                "--games" => games = value.parse().map_err(|_| invalid())?,
+                "--depth" => depth = value.parse().map_err(|_| invalid())?,
+                "--workers" => workers = value.parse().map_err(|_| invalid())?,
+                "--seed" => seed = value.parse().map_err(|_| invalid())?,
+                "--book" => books.push(PathBuf::from(value)),
+                _ => return Err(format!("Unknown datagen option {flag}\n{USAGE}")),
+            }
+        }
+        if games == 0 || workers == 0 || !(1..=MAX_SEARCH_DEPTH).contains(&depth) {
+            return Err(format!(
+                "Games and workers must be positive and depth must be between 1 and {MAX_SEARCH_DEPTH}"
+            ));
+        }
+        Ok(Some(Self {
+            dir: dir.ok_or_else(|| format!("Missing --run-dir\n{USAGE}"))?,
+            games,
+            depth,
+            workers,
+            seed,
+            books,
+        }))
+    }
+}
+
+pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), String> {
+    let started = Instant::now();
+    let dir = &settings.dir;
+    fs::create_dir_all(dir).map_err(|error| disk_error(dir, error))?;
+    let _lock = lock_directory(dir)?;
+    let games_dir = dir.join("games");
+
+    let move_gen = MoveGen::init();
+    let zobrist = Zobrist::default();
+    let (sampler, manifest) = prepare_run(&settings, &move_gen)?;
+    let completed = resume(dir, &games_dir, &manifest, settings.games)?;
+    fs::create_dir_all(&games_dir).map_err(|error| disk_error(&games_dir, error))?;
+
+    let initial = completed.len();
+    eprintln!(
+        "Datagen: {initial}/{} games already complete",
+        settings.games
+    );
+    let count = AtomicUsize::new(initial);
+    let queue = Mutex::new(GameQueue {
+        next_id: 0,
+        completed,
+        sampler,
+    });
+    let workers = settings.workers.min(settings.games - initial);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let handle = thread::Builder::new().spawn_scoped(scope, || {
+                let result = run_worker(
+                    &settings, &games_dir, &queue, &count, &move_gen, &zobrist, &stop,
+                );
+                if result.is_err() {
+                    stop.store(true, Relaxed);
+                }
+                result
+            });
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    stop.store(true, Relaxed);
+                    return Err(format!("Could not start datagen worker: {error}"));
+                }
+            }
+        }
+        let mut result = Ok(());
+        for handle in handles {
+            let worker_result = handle
+                .join()
+                .unwrap_or_else(|_| Err("Datagen worker panicked".into()));
+            if result.is_ok() {
+                result = worker_result;
+            }
+        }
+        result
+    })?;
+    drop(queue);
+
+    let done = count.load(Relaxed);
+    if done < settings.games {
+        return Err(format!(
+            "Datagen interrupted with {done}/{} games complete. Rerun with the same settings to resume.",
+            settings.games
+        ));
+    }
+    let report = publish::publish(dir, &games_dir, settings.games, settings.seed)?;
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "Datagen complete: {} unique starts, {} unique rows from {} raw rows, {} new games in {:.2}s ({:.2} games/s)",
+        report.starts,
+        report.unique,
+        report.raw,
+        done - initial,
+        seconds,
+        (done - initial) as f64 / seconds
+    );
+    Ok(())
+}
+
+fn run_worker(
+    settings: &Settings,
+    games_dir: &Path,
+    queue: &Mutex<GameQueue>,
+    count: &AtomicUsize,
+    move_gen: &MoveGen,
+    zobrist: &Zobrist,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut searcher = Searcher::from(&Position::default(move_gen, zobrist), false);
+    searcher.search_config = SearchConfig {
+        log_uci_diagnostics: false,
+        ..SearchConfig::with_d(settings.depth)
+    };
+    loop {
+        let job = queue
+            .lock()
+            .map_err(|_| "Datagen queue lock poisoned")?
+            .next(settings.games, move_gen, zobrist, stop)?;
+        let Some((id, opening)) = job else {
+            return Ok(());
+        };
+        let Some(game) = play_game(opening, &mut searcher, move_gen, zobrist, stop)
+            .map_err(|error| format!("Game {id}: {error}"))?
+        else {
+            return Ok(());
+        };
+        commit_game(games_dir, id, &game)?;
+        let done = count.fetch_add(1, Relaxed) + 1;
+        if done % 50 == 0 || done == settings.games {
+            eprintln!("Datagen: {done}/{} games complete", settings.games);
+        }
+    }
+}
+
+struct GameQueue {
+    next_id: usize,
+    completed: HashSet<usize>,
+    sampler: Sampler,
+}
+
+impl GameQueue {
+    fn next(
+        &mut self,
+        games: usize,
+        move_gen: &MoveGen,
+        zobrist: &Zobrist,
+        stop: &AtomicBool,
+    ) -> Result<Option<(usize, Opening)>, String> {
+        while self.next_id < games && !stop.load(Relaxed) {
+            let id = self.next_id;
+            self.next_id += 1;
+            // Terminal rollouts consume pool entries, so advance the sampler for every game ID.
+            let opening = self.sampler.next(id as u64, move_gen, zobrist, stop)?;
+            if !self.completed.contains(&id) {
+                return Ok(opening.map(|opening| (id, opening)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Game {
+    start: String,
+    rows: Vec<(String, i16)>,
+}
+
+fn play_game(
+    mut opening: Opening,
+    searcher: &mut Searcher,
+    move_gen: &MoveGen,
+    zobrist: &Zobrist,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<Game>, String> {
+    let SearchMode::StaticDepth(depth) = searcher.search_config.search_mode else {
+        return Err("Invalid datagen search mode".into());
+    };
+    let mut game = Game {
+        start: opening.fen(),
+        rows: Vec::new(),
+    };
+    searcher.tt.clear();
+    searcher.import_position(
+        &opening.position,
+        Some(std::mem::take(&mut opening.history)),
+    );
+    for _ in 0..MAX_PLIES {
+        if openings::is_terminal(&opening.position)
+            || searcher.search_data[0].in_three_fold(&opening.position)
+        {
+            break;
+        }
+        if stop.load(Relaxed) {
+            return Ok(None);
+        }
+        searcher.start_search(move_gen, zobrist, Some(Arc::clone(stop)));
+        if stop.load(Relaxed) {
+            return Ok(None);
+        }
+        let data = &searcher.search_data[0];
+        let (Some(score), Some(mov)) = (data.completed_score(), searcher.collect_best_move())
+        else {
+            return Err(format!(
+                "Search returned no score or move at {}",
+                opening.fen()
+            ));
+        };
+        let Some(legal_move) = opening
+            .position
+            .legal_moves()
+            .iter()
+            .copied()
+            .find(|&legal| _move::move_eq(legal, mov))
+        else {
+            return Err(format!(
+                "Search returned an illegal move at {}",
+                opening.fen()
+            ));
+        };
+        if data.completed_depth != depth {
+            return Err(format!(
+                "Search stopped at depth {} of {depth}",
+                data.completed_depth
+            ));
+        }
+        if score.abs() < MATE_BOUND
+            && opening.position.board.nof_checkers == 0
+            && !_move::is_eating(legal_move)
+            && !_move::is_promotion(legal_move)
+        {
+            game.rows.push((opening.fen(), score));
+        }
+        opening.play(legal_move, move_gen, zobrist);
+        searcher.sync_new_move(&opening.position, Some(legal_move));
+    }
+    Ok(Some(game))
+}
+
+fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, String), String> {
+    let binary =
+        std::env::current_exe().map_err(|err| format!("Could not locate engine: {err}"))?;
+    let build = checksum(&fs::read(&binary).map_err(|error| disk_error(&binary, error))?);
+    let mut manifest = [
+        "format=1".to_owned(),
+        format!("engine_version={VERSION}"),
+        format!("engine_sha256={build}"),
+        format!("games={}", settings.games),
+        format!("depth={}", settings.depth),
+        format!("seed={}", settings.seed),
+        format!("random_plies={}", openings::RANDOM_PLIES),
+        format!("minimum_opening_attempts={}", openings::MIN_ATTEMPTS),
+        format!("max_self_play_plies={MAX_PLIES}"),
+        format!("search_hash_mb={DEFAULT_TT_SIZE_MB}"),
+        "sampling=quiet_non_mate".to_owned(),
+        "label_deduplication=placement_and_mover".to_owned(),
+        String::new(),
+    ]
+    .join("\n");
+    let mut pool = Pool::default();
+    if settings.books.is_empty() {
+        manifest.push_str("opening=startpos\n");
+    }
+    for (index, book) in settings.books.iter().enumerate() {
+        let bytes = fs::read(book).map_err(|error| disk_error(book, error))?;
+        let digest = checksum(&bytes);
+        manifest.push_str(&format!("book_{}_sha256={digest}\n", index + 1));
+        let contents = std::str::from_utf8(&bytes).map_err(|error| disk_error(book, error))?;
+        let stats = pool.add_book(contents, move_gen);
+        eprintln!(
+            "{}: {} valid, {} invalid, {} unique, {} overlapping earlier books",
+            book.display(),
+            stats.valid,
+            stats.invalid,
+            stats.unique,
+            stats.overlap
+        );
+        if stats.valid == 0 {
+            return Err(format!(
+                "{}: book has no valid standard-chess positions",
+                book.display()
+            ));
+        }
+    }
+    if !settings.books.is_empty() {
+        eprintln!("Opening pool: {} unique positions", pool.len());
+    }
+    Ok((pool.sampler(settings.seed), manifest))
+}
+
+fn checksum(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn lock_directory(dir: &Path) -> Result<File, String> {
+    let path = dir.join(".lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| disk_error(&path, error))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(format!("{}: run directory is locked", dir.display())),
+        Err(TryLockError::Error(error)) => Err(disk_error(&path, error)),
+    }
+}
+
+fn resume(
+    dir: &Path,
+    games_dir: &Path,
+    manifest: &str,
+    games: usize,
+) -> Result<HashSet<usize>, String> {
+    let path = dir.join("manifest.txt");
+    match fs::read_to_string(&path) {
+        Ok(previous) if previous == manifest => completed_games(games_dir, games),
+        Ok(previous) => {
+            let change = previous
+                .lines()
+                .zip(manifest.lines())
+                .find(|(old, new)| old != new)
+                .map_or_else(
+                    || "number of manifest entries changed".to_owned(),
+                    |(old, new)| format!("expected {old}, got {new}"),
+                );
+            Err(format!(
+                "{}: run manifest does not match ({change})",
+                path.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let completed = completed_games(games_dir, games)?;
+            if !completed.is_empty() || dir.join("positions.txt").exists() {
+                return Err(format!(
+                    "{}: manifest missing from an existing run",
+                    path.display()
+                ));
+            }
+            atomic_write(&path, |output| output.write_all(manifest.as_bytes()))?;
+            Ok(completed)
+        }
+        Err(error) => Err(disk_error(&path, error)),
+    }
+}
+
+fn game_path(dir: &Path, id: usize) -> PathBuf {
+    dir.join(format!("{id}.txt"))
+}
+
+fn completed_games(dir: &Path, games: usize) -> Result<HashSet<usize>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(disk_error(dir, error)),
+    };
+    let mut completed = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| disk_error(dir, error))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "txt") {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<usize>().ok());
+            if let Some(id) = id.filter(|&id| id < games && path == game_path(dir, id)) {
+                completed.insert(id);
+            } else {
+                return Err(format!("{}: unexpected game file", path.display()));
+            }
+        }
+    }
+    Ok(completed)
+}
+
+fn commit_game(dir: &Path, id: usize, game: &Game) -> Result<(), String> {
+    atomic_write(&game_path(dir, id), |output| {
+        writeln!(output, "start {}", game.start)?;
+        for (fen, score) in &game.rows {
+            writeln!(output, "{fen} | {score}")?;
+        }
+        Ok(())
+    })
+}
+
+fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> Result<(), String> {
+    atomic_write_from(path, &path.with_extension("tmp"), write)
+}
+
+fn atomic_write_from(
+    path: &Path,
+    temp: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> Result<(), String> {
+    let file = File::create(temp).map_err(|error| disk_error(temp, error))?;
+    let mut output = BufWriter::new(file);
+    write(&mut output)
+        .and_then(|_| output.flush())
+        .and_then(|_| output.get_ref().sync_all())
+        .map_err(|error| disk_error(temp, error))?;
+    drop(output);
+    fs::rename(temp, path).map_err(|error| disk_error(path, error))?;
+    #[cfg(unix)]
+    {
+        let parent = path.parent().unwrap();
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| disk_error(parent, error))?;
+    }
+    Ok(())
+}
+
+fn disk_error(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("{}: {error}", path.display())
+}

@@ -366,7 +366,7 @@ impl Board {
         }
     }
 
-    fn repetition_ep(&self, move_gen: &MoveGen) -> Option<u32> {
+    pub(crate) fn repetition_ep(&self, move_gen: &MoveGen) -> Option<u32> {
         if self.no_legal_en_passant(move_gen) {
             None
         } else {

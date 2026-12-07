@@ -325,6 +325,10 @@ pub fn fen_to_board(
 }
 
 pub fn board_to_fen(board: &Board) -> String {
+    board_to_fen_with_fullmove(board, 1)
+}
+
+pub(crate) fn board_to_fen_with_fullmove(board: &Board, fullmove: u64) -> String {
     let mut fen = String::with_capacity(64);
 
     for rank in (0usize..8).rev() {
@@ -395,7 +399,8 @@ pub fn board_to_fen(board: &Board) -> String {
 
     fen.push(' ');
     fen.push_str(&board.half_move_clock.to_string());
-    fen.push_str(" 1");
+    fen.push(' ');
+    fen.push_str(&fullmove.to_string());
 
     fen
 }

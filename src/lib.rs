@@ -1,4 +1,5 @@
 pub mod bench;
+pub mod datagen;
 pub mod game;
 pub mod repr;
 pub mod search;
