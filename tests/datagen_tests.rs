@@ -171,7 +171,7 @@ fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
         Command::new(ENGINE)
             .args(["datagen", "--run-dir"])
             .arg(&run)
-            .args(["--games", "1", "--workers", "1", "--book"])
+            .args(["--workers", "1", "--book"])
             .arg(&book)
             .args(flags)
             .output()
@@ -187,7 +187,7 @@ fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
         "mutually exclusive",
     );
 
-    success(generate(&["--soft-nodes", "1"]));
+    success(generate(&["--games", "1", "--soft-nodes", "1"]));
     let manifest = fs::read_to_string(run.join("manifest.txt")).unwrap();
     assert!(manifest.lines().any(|line| line == "soft_nodes=1"));
     let positions = fs::read(run.join("positions.txt")).unwrap();
@@ -199,14 +199,93 @@ fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
         fs::read(reference.join("positions.txt")).unwrap()
     );
 
+    // Fail quickly if resume schedules an extra game.
+    fs::create_dir(run.join("games/1.tmp")).unwrap();
     let resume = generate(&["--soft-nodes", "1"]);
     assert!(String::from_utf8_lossy(&resume.stderr).contains("1/1 games already complete"));
     success(resume);
+    assert_eq!(
+        fs::read_to_string(run.join("manifest.txt")).unwrap(),
+        manifest
+    );
     failure(
         generate(&["--soft-nodes", "2"]),
         "expected soft_nodes=1, got soft_nodes=2",
     );
     failure(generate(&[]), "expected soft_nodes=1, got depth=6");
+}
+
+#[test]
+fn datagen_extends_a_published_run() {
+    let dir = TestDir::new();
+    let book = dir.0.join("openings.epd");
+    fs::write(
+        &book,
+        format!("{START}\n{ROOK} w - - 0 1\n{ROOK} b - - 0 1\n"),
+    )
+    .unwrap();
+    let run = dir.0.join("run");
+    success(datagen(&run, 2, 1, 1, &book).output().unwrap());
+
+    let manifest = run.join("manifest.txt");
+    let publication = run.join("positions.txt");
+    let original_manifest = fs::read_to_string(&manifest).unwrap();
+    let original_positions = fs::read(&publication).unwrap();
+    let game_files = ["games/0.txt", "games/1.txt"].map(|name| run.join(name));
+    let snapshot = |path: &Path| {
+        (
+            fs::read(path).unwrap(),
+            fs::metadata(path).unwrap().modified().unwrap(),
+        )
+    };
+    let completed = game_files.each_ref().map(|path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        snapshot(path)
+    });
+
+    let unexpected = run.join("games/2.txt");
+    fs::copy(&game_files[0], &unexpected).unwrap();
+    failure(
+        datagen(&run, 4, 1, 2, &book).output().unwrap(),
+        "2.txt: unexpected game file",
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), original_manifest);
+    assert_eq!(fs::read(&publication).unwrap(), original_positions);
+    fs::remove_file(unexpected).unwrap();
+
+    success(datagen(&run, 4, 1, 2, &book).output().unwrap());
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        original_manifest.replace("\ngames=2\n", "\ngames=4\n")
+    );
+    assert_eq!(game_files.each_ref().map(|path| snapshot(path)), completed);
+
+    let reference = dir.0.join("reference");
+    success(datagen(&reference, 4, 1, 1, &book).output().unwrap());
+    let saved_publication = snapshot(&publication);
+    assert_ne!(saved_publication.0, original_positions);
+    assert_eq!(
+        saved_publication.0,
+        fs::read(reference.join("positions.txt")).unwrap()
+    );
+
+    let saved_manifest = snapshot(&manifest);
+    for (games, depth, message) in [
+        (3, 1, "cannot decrease --games from 4 to 3"),
+        (5, 2, "expected depth=1, got depth=2"),
+    ] {
+        failure(
+            datagen(&run, games, depth, 1, &book).output().unwrap(),
+            message,
+        );
+        assert_eq!(snapshot(&manifest), saved_manifest);
+        assert_eq!(snapshot(&publication), saved_publication);
+    }
 }
 
 #[test]

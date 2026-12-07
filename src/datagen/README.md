@@ -19,9 +19,11 @@ budget and uses its move and score, so the final count can exceed N.
 Start format 2 in a fresh run directory. The run directory holds
 `manifest.txt` and one file per finished game in
 `games/`. After Ctrl+C or SIGTERM, rerun the command with the same engine binary,
-book contents and order, seed, search limit, and game count. You can change
-`--workers` when you resume. Keep the same binary until the run finishes because
-its SHA-256 is part of the manifest.
+book contents and order, seed, and search limit. You can change `--workers`.
+Omit `--games` to use the saved target on resume or to default to 1,000 games
+for a new run. Pass a larger `--games` total to extend a run, including one
+that already published `positions.txt`. Use the same binary for the initial
+batch and every extension because its SHA-256 is part of the manifest.
 
 Each game file begins with its start FEN, followed by `FEN | eval | result`
 rows. Positive centipawn evals favor White. Every row carries the game's
@@ -30,10 +32,11 @@ for a loss). Checkmate on the 200th self-play ply counts as a win for the
 mating side. Games still in progress at that limit count as draws.
 
 The completed run publishes deduplicated rows to
-`.data/nnue-pilot-v2/positions.txt`. For each placement and side to move, the
-earliest row in game ID and file order supplies the FEN, eval, and result. A seeded
-SHA-256 sort gives the rows a reproducible shuffled order for the same seed
-and completed games.
+`.data/nnue-pilot-v2/positions.txt`. An extension reuses finished games and
+replaces `positions.txt` once all games for the new target are complete.
+For each placement and side to move, the earliest row in game ID and file order
+supplies the FEN, eval, and result. A seeded SHA-256 sort gives the rows a
+reproducible shuffled order for the same seed and completed games.
 
 Publication sorts batches with a 32 MiB record-storage budget and merges them
 from the reserved `.publish` directory. Allow temporary disk space alongside

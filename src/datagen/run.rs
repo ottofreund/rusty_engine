@@ -27,12 +27,14 @@ use crate::search::{
 use crate::utils::zobrist::Zobrist;
 
 const MAX_PLIES: usize = 200;
+const DEFAULT_GAMES: usize = 1000;
 pub(super) const USAGE: &str =
-    "Usage: rusty_engine datagen --run-dir DIR [--games 1000] [--depth 6 | --soft-nodes N] [--workers 4] [--seed 1] [--book FILE ...]";
+    "Usage: rusty_engine datagen --run-dir DIR [--games N] [--depth 6 | --soft-nodes N] [--workers 4] [--seed 1] [--book FILE ...]\n\
+     --games defaults to 1000 for a new run and the saved target on resume.";
 
 pub(super) struct Settings {
     dir: PathBuf,
-    games: usize,
+    games: Option<usize>,
     search_mode: SearchMode,
     workers: usize,
     seed: u64,
@@ -42,7 +44,7 @@ pub(super) struct Settings {
 impl Settings {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut dir = None;
-        let (mut games, mut workers, mut seed) = (1000, 4, 1);
+        let (mut games, mut workers, mut seed) = (None, 4, 1);
         let mut search_mode = SearchMode::StaticDepth(6);
         let mut books = Vec::new();
         let mut flags = HashSet::new();
@@ -59,7 +61,7 @@ impl Settings {
             let invalid = || format!("Invalid {flag} value: {value}");
             match flag.as_str() {
                 "--run-dir" => dir = Some(PathBuf::from(value)),
-                "--games" => games = value.parse().map_err(|_| invalid())?,
+                "--games" => games = Some(value.parse().map_err(|_| invalid())?),
                 "--depth" => {
                     let depth = value.parse().map_err(|_| invalid())?;
                     if !(1..=MAX_SEARCH_DEPTH).contains(&depth) {
@@ -83,7 +85,7 @@ impl Settings {
         if flags.contains("--depth") && flags.contains("--soft-nodes") {
             return Err("--depth and --soft-nodes are mutually exclusive".into());
         }
-        if games == 0 || workers == 0 {
+        if games == Some(0) || workers == 0 {
             return Err("Games and workers must be positive".into());
         }
         Ok(Some(Self {
@@ -107,27 +109,31 @@ pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), Strin
     let move_gen = MoveGen::init();
     let zobrist = Zobrist::default();
     let (sampler, manifest) = prepare_run(&settings, &move_gen)?;
-    let completed = resume(dir, &games_dir, &manifest, settings.games)?;
+    let (games, completed) = resume(dir, &games_dir, &manifest, settings.games)?;
     fs::create_dir_all(&games_dir).map_err(|error| disk_error(&games_dir, error))?;
 
     let initial = completed.len();
-    eprintln!(
-        "Datagen: {initial}/{} games already complete",
-        settings.games
-    );
+    eprintln!("Datagen: {initial}/{games} games already complete");
     let count = AtomicUsize::new(initial);
     let queue = Mutex::new(GameQueue {
         next_id: 0,
         completed,
         sampler,
     });
-    let workers = settings.workers.min(settings.games - initial);
+    let workers = settings.workers.min(games - initial);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let handle = thread::Builder::new().spawn_scoped(scope, || {
                 let result = run_worker(
-                    &settings, &games_dir, &queue, &count, &move_gen, &zobrist, &stop,
+                    settings.search_mode,
+                    games,
+                    &games_dir,
+                    &queue,
+                    &count,
+                    &move_gen,
+                    &zobrist,
+                    &stop,
                 );
                 if result.is_err() {
                     stop.store(true, Relaxed);
@@ -156,13 +162,15 @@ pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), Strin
     drop(queue);
 
     let done = count.load(Relaxed);
-    if done < settings.games {
+    if done < games {
         return Err(format!(
-            "Datagen interrupted with {done}/{} games complete. Rerun with the same settings to resume.",
-            settings.games
+            "Datagen interrupted with {done}/{games} games complete. \
+             Resume with the same engine, books, seed, and search limit. \
+             Omit --games to use the saved target, or increase it to extend the run. \
+             You can change --workers."
         ));
     }
-    let report = publish::publish(dir, &games_dir, settings.games, settings.seed)?;
+    let report = publish::publish(dir, &games_dir, games, settings.seed)?;
     let seconds = started.elapsed().as_secs_f64();
     eprintln!(
         "Datagen complete: {} unique starts, {} unique rows from {} raw rows, {} new games in {:.2}s ({:.2} games/s)",
@@ -177,7 +185,8 @@ pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), Strin
 }
 
 fn run_worker(
-    settings: &Settings,
+    search_mode: SearchMode,
+    games: usize,
     games_dir: &Path,
     queue: &Mutex<GameQueue>,
     count: &AtomicUsize,
@@ -187,7 +196,7 @@ fn run_worker(
 ) -> Result<(), String> {
     let mut searcher = Searcher::from(&Position::default(move_gen, zobrist), false);
     searcher.search_config = SearchConfig {
-        search_mode: settings.search_mode,
+        search_mode,
         log_uci_diagnostics: false,
         ..SearchConfig::default()
     };
@@ -195,7 +204,7 @@ fn run_worker(
         let job = queue
             .lock()
             .map_err(|_| "Datagen queue lock poisoned")?
-            .next(settings.games, move_gen, zobrist, stop)?;
+            .next(games, move_gen, zobrist, stop)?;
         let Some((id, opening)) = job else {
             return Ok(());
         };
@@ -206,8 +215,8 @@ fn run_worker(
         };
         commit_game(games_dir, id, &game)?;
         let done = count.fetch_add(1, Relaxed) + 1;
-        if done % 50 == 0 || done == settings.games {
-            eprintln!("Datagen: {done}/{} games complete", settings.games);
+        if done % 50 == 0 || done == games {
+            eprintln!("Datagen: {done}/{games} games complete");
         }
     }
 }
@@ -345,7 +354,7 @@ fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, Stri
         "format=2".to_owned(),
         format!("engine_version={VERSION}"),
         format!("engine_sha256={build}"),
-        format!("games={}", settings.games),
+        format!("games={}", settings.games.unwrap_or(DEFAULT_GAMES)),
         match settings.search_mode {
             SearchMode::StaticDepth(depth) => format!("depth={depth}"),
             SearchMode::SoftNodes(nodes) => format!("soft_nodes={nodes}"),
@@ -416,24 +425,54 @@ fn resume(
     dir: &Path,
     games_dir: &Path,
     manifest: &str,
-    games: usize,
-) -> Result<HashSet<usize>, String> {
+    requested_games: Option<usize>,
+) -> Result<(usize, HashSet<usize>), String> {
     let path = dir.join("manifest.txt");
-    match fs::read_to_string(&path) {
-        Ok(previous) if previous == manifest => completed_games(games_dir, games),
+    let games = requested_games.unwrap_or(DEFAULT_GAMES);
+    let completed = match fs::read_to_string(&path) {
+        Ok(previous) if previous == manifest => {
+            return Ok((games, completed_games(games_dir, games)?));
+        }
         Ok(previous) => {
-            let change = previous
+            let previous_games = previous
                 .lines()
-                .zip(manifest.lines())
-                .find(|(old, new)| old != new)
-                .map_or_else(
-                    || "number of manifest entries changed".to_owned(),
-                    |(old, new)| format!("expected {old}, got {new}"),
-                );
-            Err(format!(
-                "{}: run manifest does not match ({change})",
-                path.display()
-            ))
+                .find_map(|line| line.strip_prefix("games="))
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|&value| value > 0)
+                .ok_or_else(|| {
+                    format!("{}: invalid games target in run manifest", path.display())
+                })?;
+            let manifest_at_previous_target = manifest.replacen(
+                &format!("\ngames={games}\n"),
+                &format!("\ngames={previous_games}\n"),
+                1,
+            );
+            if previous != manifest_at_previous_target {
+                let change = previous
+                    .lines()
+                    .zip(manifest_at_previous_target.lines())
+                    .find(|(old, new)| old != new)
+                    .map_or_else(
+                        || "manifest entries changed".to_owned(),
+                        |(old, new)| format!("expected {old}, got {new}"),
+                    );
+                return Err(format!(
+                    "{}: run manifest does not match ({change})",
+                    path.display()
+                ));
+            }
+            let target = requested_games.unwrap_or(previous_games);
+            if target < previous_games {
+                return Err(format!(
+                    "{}: cannot decrease --games from {previous_games} to {target}",
+                    path.display()
+                ));
+            }
+            let completed = completed_games(games_dir, previous_games)?;
+            if target == previous_games {
+                return Ok((target, completed));
+            }
+            completed
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let completed = completed_games(games_dir, games)?;
@@ -443,11 +482,12 @@ fn resume(
                     path.display()
                 ));
             }
-            atomic_write(&path, |output| output.write_all(manifest.as_bytes()))?;
-            Ok(completed)
+            completed
         }
-        Err(error) => Err(disk_error(&path, error)),
-    }
+        Err(error) => return Err(disk_error(&path, error)),
+    };
+    atomic_write(&path, |output| output.write_all(manifest.as_bytes()))?;
+    Ok((games, completed))
 }
 
 fn game_path(dir: &Path, id: usize) -> PathBuf {
