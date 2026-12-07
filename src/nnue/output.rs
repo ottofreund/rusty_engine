@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{
     nnue::{
         accumulator::HL_SIZE,
@@ -6,9 +8,10 @@ use crate::{
     repr::types::opposite_turn,
 };
 
+#[derive(Clone)]
 pub struct Output {
     pub cached: Option<(u32, i32)>,
-    pub weights: Vec<i32>,
+    pub weights: Arc<[i32]>,
     pub bias: i32,
 }
 

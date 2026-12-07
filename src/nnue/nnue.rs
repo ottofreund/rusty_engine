@@ -1,4 +1,4 @@
-use std::mem::size_of;
+use std::{mem::size_of, sync::OnceLock};
 
 use crate::{
     nnue::{
@@ -20,14 +20,31 @@ pub const OUTPUT_SCALE: i32 = HIDDEN_SCALE * OUTPUT_WEIGHT_SCALE;
 const HIDDEN_WEIGHTS: usize = INPUT_SIZE * HL_SIZE;
 const WEIGHT_BYTES: usize = (HIDDEN_WEIGHTS + 3 * HL_SIZE + 1) * size_of::<i32>();
 
+#[derive(Clone)]
 pub struct Nnue {
     accumulator: Accumulator,
     output: Output,
 }
 
 impl Nnue {
+    pub(crate) fn embedded(board: &Board) -> Self {
+        static NETWORK: OnceLock<Nnue> = OnceLock::new();
+        let mut network = NETWORK
+            .get_or_init(|| {
+                Self::load(include_bytes!("network.nnue"), [0; 12])
+                    .expect("embedded NNUE weights must be valid")
+            })
+            .clone();
+        network.add_pieces(board.pieces);
+        network
+    }
+
     /// Loads little-endian i32 parameters in exporter order for the starting board.
     pub fn from_bytes(bytes: &[u8], board: Board) -> Result<Self, &'static str> {
+        Self::load(bytes, board.pieces)
+    }
+
+    fn load(bytes: &[u8], pieces: [u64; 12]) -> Result<Self, &'static str> {
         if bytes.len() != WEIGHT_BYTES {
             return Err("Incorrect NNUE weight file length");
         }
@@ -61,12 +78,12 @@ impl Nnue {
             return Err("NNUE output accumulator may overflow");
         }
 
-        Ok(Self::new(
+        Ok(Self::with_pieces(
             hl_weights,
             hl_biases,
             out_weights,
             out_bias,
-            board,
+            pieces,
         ))
     }
 
@@ -80,26 +97,38 @@ impl Nnue {
         out_bias: i32,
         board: Board,
     ) -> Self {
+        Self::with_pieces(hl_weights, hl_biases, out_weights, out_bias, board.pieces)
+    }
+
+    fn with_pieces(
+        hl_weights: Vec<i32>,
+        hl_biases: [i32; HL_SIZE],
+        out_weights: Vec<i32>,
+        out_bias: i32,
+        pieces: [u64; 12],
+    ) -> Self {
         assert_eq!(hl_weights.len(), HIDDEN_WEIGHTS, "first-layer weights");
         assert_eq!(out_weights.len(), 2 * HL_SIZE, "output weights");
-        let mut accumulator = Accumulator {
-            values: [hl_biases; 2],
-            weights: hl_weights,
+        let mut network = Self {
+            accumulator: Accumulator {
+                values: [hl_biases; 2],
+                weights: hl_weights.into(),
+            },
+            output: Output {
+                cached: None,
+                weights: out_weights.into(),
+                bias: out_bias,
+            },
         };
-        for (piece, mut squares) in board.pieces.into_iter().enumerate() {
+        network.add_pieces(pieces);
+        network
+    }
+
+    fn add_pieces(&mut self, pieces: [u64; 12]) {
+        for (piece, mut squares) in pieces.into_iter().enumerate() {
             while squares != 0 {
-                let square = pop_lsb(&mut squares) as usize;
-                accumulator.add(piece, square);
+                self.accumulator.add(piece, pop_lsb(&mut squares) as usize);
             }
-        }
-        let output = Output {
-            cached: None,
-            weights: out_weights,
-            bias: out_bias,
-        };
-        Self {
-            accumulator,
-            output,
         }
     }
 
@@ -126,8 +155,8 @@ impl Nnue {
         };
 
         if !UNDO {
-            self.accumulator.subtract(moved_piece, from);
-            self.accumulator.add(to_piece, to);
+            self.accumulator
+                .move_piece((moved_piece, from), (to_piece, to));
         }
 
         if _move::is_eating(mov) {
@@ -159,14 +188,13 @@ impl Nnue {
             } else {
                 (rook_from, rook_to)
             };
-            self.accumulator.subtract(rook, from);
-            self.accumulator.add(rook, to);
+            self.accumulator.move_piece((rook, from), (rook, to));
         }
 
         // Restore special-move features before reversing the mover's changes.
         if UNDO {
-            self.accumulator.subtract(to_piece, to);
-            self.accumulator.add(moved_piece, from);
+            self.accumulator
+                .move_piece((to_piece, to), (moved_piece, from));
         }
         self.output.cached = None;
     }

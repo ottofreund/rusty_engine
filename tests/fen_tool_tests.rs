@@ -63,15 +63,16 @@ fn half_move_clock_updates_and_unmakes() {
 }
 
 #[test]
-fn material_validation_preserves_synthetic_positions_but_rejects_score_overflow() {
-    let maximum_promoted_material = "k7/QQQQQQQQ/QRRBBNNK/8/8/8/8/8 w - - 0 1".to_owned();
-    assert!(fen_tool::is_valid_fen(&maximum_promoted_material));
+fn fen_validation_requires_one_king_per_side_and_allows_synthetic_material() {
+    let high_material = "k7/QQQQQQQQ/QQQQQQ1K/8/8/8/8/8 w - - 0 1".to_owned();
+    assert!(fen_tool::is_valid_fen(&high_material));
 
     let synthetic_extra_pawn = "rnbqkbnr/pppppppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1".to_owned();
     assert!(fen_tool::is_valid_fen(&synthetic_extra_pawn));
 
-    let impossible_queen_count = "QQQQQQQk/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQK w - - 0 1".to_owned();
-    assert!(!fen_tool::is_valid_fen(&impossible_queen_count));
+    for fen in ["8/8/8/8/8/8/8/K7 w - - 0 1", "k7/8/8/8/8/8/8/KK6 w - - 0 1"] {
+        assert!(!fen_tool::is_valid_fen(&fen.to_owned()));
+    }
 }
 
 fn legal_move_matching(pos: &rusty_engine::repr::position::Position, from: u32, to: u32) -> u32 {

@@ -52,9 +52,8 @@ principal-variation search, and a UCI command-line interface.
 
 ### Evaluation
 
-- Material and piece-square evaluation, with game-phase interpolation between
-  opening and endgame pawn and king tables
-- Bonuses for passed pawns and the bishop pair
+- Incremental NNUE evaluation using the embedded `src/nnue/network.nnue` weights
+  for search, benchmarking, and self-play data generation
 
 ### Interfaces
 
@@ -150,6 +149,6 @@ are printed afterward.
 
 ## Remaining Work
 
-Planned work includes multithreaded search, search extensions, incremental
-evaluation and richer positional terms, large-page allocation for the
+Planned work includes multithreaded search, search extensions, richer positional
+terms, large-page allocation for the
 transposition table, and full UCI pondering with `go ponder` and `ponderhit`.

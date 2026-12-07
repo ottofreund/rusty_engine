@@ -1,13 +1,10 @@
-use crate::{
-    repr::{
-        _move::NULL_MOVE,
-        move_gen::{add_en_passant, MoveGen},
-        types::{
-            opposite_turn, B_BISHOP_U, B_KING, B_KING_U, B_KNIGHT_U, B_PAWN_U, B_QUEEN_U, B_ROOK_U,
-            WHITE, W_BISHOP_U, W_KING, W_KING_U, W_KNIGHT_U, W_PAWN_U, W_QUEEN_U, W_ROOK_U,
-        },
+use crate::repr::{
+    _move::NULL_MOVE,
+    move_gen::{add_en_passant, MoveGen},
+    types::{
+        opposite_turn, B_BISHOP_U, B_KING, B_KING_U, B_KNIGHT_U, B_PAWN_U, B_QUEEN_U, B_ROOK_U,
+        WHITE, W_BISHOP_U, W_KING, W_KING_U, W_KNIGHT_U, W_PAWN_U, W_QUEEN_U, W_ROOK_U,
     },
-    search::eval::{MAX_LATE_GAME_PHASE, PHASE_MULTIPLIERS},
 };
 
 pub const FILES: [u64; 8] = [
@@ -31,7 +28,7 @@ pub const RANKS: [u64; 8] = [
     0xFF00000000000000,
 ];
 pub const EDGES: u64 = FILES[0] | FILES[7] | RANKS[0] | RANKS[7];
-pub(crate) const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55;
+const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55;
 /// Mutable state board representing a legal chess position
 #[derive(Clone, Debug)]
 pub struct Board {
@@ -50,8 +47,6 @@ pub struct Board {
     pub white_pinned_restrictions: [u64; 64],
     pub black_pinned_restrictions: [u64; 64],
     pub meta_attacks: u64, //when checked by scanner, this contains the squares behind the king
-    pub late_game_phase: usize,
-    phase_material: usize,
     pub major_minor_count: u32,
     pub half_move_clock: u32,
     ws: u32, //white short castling right distance
@@ -217,33 +212,6 @@ impl Board {
         return;
     }
 
-    /// Only called during initialization
-    fn phase_material_from_pieces(pieces: &[u64; 12]) -> usize {
-        pieces
-            .iter()
-            .zip(PHASE_MULTIPLIERS)
-            .map(|(piece_bb, multiplier)| piece_bb.count_ones() as usize * multiplier as usize)
-            .sum()
-    }
-
-    /// Incremental update to phase
-    pub(crate) fn update_late_game_phase(
-        &mut self,
-        removed_piece: Option<usize>,
-        added_piece: Option<usize>,
-    ) {
-        let removed_phase = removed_piece.map_or(0, |piece| PHASE_MULTIPLIERS[piece] as usize);
-        let added_phase = added_piece.map_or(0, |piece| PHASE_MULTIPLIERS[piece] as usize);
-
-        if removed_phase == added_phase {
-            return;
-        }
-
-        self.phase_material -= removed_phase;
-        self.phase_material += added_phase;
-        self.late_game_phase = MAX_LATE_GAME_PHASE.saturating_sub(self.phase_material);
-    }
-
     pub fn default_board(move_gen: &MoveGen) -> Self {
         let pieces: [u64; 12] = [
             65280,
@@ -297,8 +265,6 @@ impl Board {
         move_gen: &MoveGen,
         half_move_clock: u32,
     ) -> Self {
-        let phase_material = Self::phase_material_from_pieces(&pieces);
-        let late_game_phase = MAX_LATE_GAME_PHASE.saturating_sub(phase_material);
         let mut res: Board = Self {
             pieces,
             white_occupation,
@@ -318,8 +284,6 @@ impl Board {
             nof_checkers: 0,
             check_block_sqrs: 0,
             meta_attacks: 0,
-            late_game_phase,
-            phase_material,
             major_minor_count,
             half_move_clock,
         }; //set computable to some defaults and compute now to get correct vals

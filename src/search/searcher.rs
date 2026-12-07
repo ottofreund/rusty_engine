@@ -1,17 +1,21 @@
 use std::{cmp::{max, min}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 
 use crate::{
+    nnue::nnue::Nnue,
     repr::{
         _move::{self, *}, board::Board, move_gen::MoveGen, position::Position,
     }, search::{
-        eval::{Evaluator, MATE_BOUND, MATE_EVAL, PIECE_MATERIAL_VALUE}, search_config::*, search_data::{SearchData, get_triang_pv_ply_idx_table}, tt::{TTEntry, TTEntryType, TranspositionTable},
+        search_config::*,
+        search_data::{SearchData, get_triang_pv_ply_idx_table},
+        see::PIECE_MATERIAL_VALUE,
+        tt::{TTEntry, TTEntryType, TranspositionTable},
+        MATE_BOUND, MATE_EVAL,
     }, utils::zobrist::Zobrist,
 };
 
 pub const MAX_SEARCH_DEPTH: usize = 50;
 const THREAD_COUNT: usize = 4;
-const STOP_CHECK_INTERVAL: u64 = 8192;
-const TIMED_STOP_CHECK_INTERVAL: u64 = 256;
+const STOP_CHECK_INTERVAL: u64 = 256;
 const ALPHA_INIT: i16 = -i16::MAX;
 const BETA_INIT: i16 = i16::MAX;
 const EVAL_INIT: i16 = -i16::MAX;
@@ -31,21 +35,18 @@ const GOOD_CAPTURE_BONUS: i32 = 100_000;
 struct SearchControl<'a> {
     soft_target: Option<Duration>,
     hard_limit: Option<(Instant, Duration)>,
-    stop_check_mask: u64,
     kill_switch: Option<&'a AtomicBool>,
 }
 
 impl<'a> SearchControl<'a> {
-    fn new(soft_ms: Option<u64>, hard_ms: Option<u64>, kill_switch: Option<&'a AtomicBool>) -> Self {
-        let interval = if hard_ms.is_some() {
-            TIMED_STOP_CHECK_INTERVAL
-        } else {
-            STOP_CHECK_INTERVAL
-        };
+    fn new(
+        soft_ms: Option<u64>,
+        hard_ms: Option<u64>,
+        kill_switch: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             soft_target: soft_ms.map(Duration::from_millis),
             hard_limit: hard_ms.map(|ms| (Instant::now(), Duration::from_millis(ms))),
-            stop_check_mask: interval - 1,
             kill_switch,
         }
     }
@@ -60,7 +61,7 @@ impl<'a> SearchControl<'a> {
 
     #[inline]
     fn should_stop(&self, positions_searched: u64) -> bool {
-        positions_searched & self.stop_check_mask == 0
+        positions_searched & (STOP_CHECK_INTERVAL - 1) == 0
             && positions_searched != 0
             && (self.time_expired() || self.stop_requested())
     }
@@ -111,9 +112,13 @@ pub struct Searcher {
     pub search_data: Vec<SearchData>,
     pub multithreaded: bool,
     pub search_config: SearchConfig,
-    pub evaluator: Evaluator,
     pub tt: TranspositionTable,
     last_sync_deviates_from_pv: bool,
+}
+
+fn nnue_score(nnue: &mut Nnue, side_to_move: u32) -> i16 {
+    let max_eval = i32::from(MATE_BOUND - 1);
+    nnue.get_output(side_to_move).clamp(-max_eval, max_eval) as i16
 }
 
 //minimax with alpha beta pruning, ran by iterative deepening
@@ -211,7 +216,6 @@ impl Searcher {
             search_data,
             multithreaded: multithreaded,
             search_config,
-            evaluator: Evaluator::default(),
             tt: TranspositionTable::default(),
             last_sync_deviates_from_pv: true,
         };
@@ -270,7 +274,7 @@ impl Searcher {
             is_null_window: bool,
             prev_pv: &[u32],
             pos: &mut Position,
-            evaluator: &Evaluator,
+            nnue: &mut Nnue,
             search_data: &mut SearchData,
             move_gen: &MoveGen,
             zobrist: &Zobrist,
@@ -279,7 +283,7 @@ impl Searcher {
         ) -> i16 {
             if d <= 0 && use_quiescence {
                 return Searcher::quiescence(
-                    ply, alpha, beta, is_pv_node, None, pos, evaluator, search_data, move_gen, zobrist,
+                    ply, alpha, beta, is_pv_node, None, pos, nnue, search_data, move_gen, zobrist,
                     control, tt,
                 );
             }
@@ -309,7 +313,7 @@ impl Searcher {
                 return 0;
             }
             if d <= 0 {
-                return evaluator.eval(pos.board.pieces, pos.board.turn, pos.board.late_game_phase);
+                return nnue_score(nnue, pos.board.turn);
             }
 
             let depth = d.max(0) as u8;
@@ -351,7 +355,7 @@ impl Searcher {
                 && pos.board.has_non_pawn_material();
             let can_prune_quiets = ply > 0 && !in_check && alpha >= 0 && beta < MATE_BOUND;
             let static_eval = if can_prune_with_quiescence || null_move_allowed || can_prune_quiets {
-                evaluator.eval(pos.board.pieces, pos.board.turn, pos.board.late_game_phase)
+                nnue_score(nnue, pos.board.turn)
             } else {
                 0
             };
@@ -373,7 +377,7 @@ impl Searcher {
                 let margin = 245 + 140 * depth * depth;
                 if i32::from(static_eval) < i32::from(alpha) - margin { //can razor?
                     let value = Searcher::quiescence(
-                        ply, alpha - 1, alpha, false, Some(static_eval), pos, evaluator,
+                        ply, alpha - 1, alpha, false, Some(static_eval), pos, nnue,
                         search_data, move_gen, zobrist, control, tt,
                     );
                     if value == EVAL_QUIT || (value < alpha && value.abs() < MATE_BOUND) {
@@ -383,6 +387,7 @@ impl Searcher {
             }
 
             if null_move_allowed && static_eval >= beta {
+                // A null move changes the output perspective and leaves the accumulator intact.
                 pos.make_null_move(move_gen, zobrist);
                 // A repetition must stay within the real moves after the pass.
                 let repetition_start = search_data.repetition_start;
@@ -399,7 +404,7 @@ impl Searcher {
                     true,
                     prev_pv,
                     pos,
-                    evaluator,
+                    nnue,
                     search_data,
                     move_gen,
                     zobrist,
@@ -478,6 +483,7 @@ impl Searcher {
                 };
                 
                 pos.make_move(mov, true, false, use_quiescence && d == 1, move_gen, zobrist);
+                nnue.efficient_update(mov);
                 search_data.board_hash_history.push(pos.zhash);
 
                 let lmr: i16 = if d < 3 || i == s || follows_prev_pv { 
@@ -499,7 +505,7 @@ impl Searcher {
                         false,
                         prev_pv,
                         pos,
-                        evaluator,
+                        nnue,
                         search_data,
                         move_gen,
                         zobrist,
@@ -520,7 +526,7 @@ impl Searcher {
                             true,
                             prev_pv,
                             pos,
-                            evaluator,
+                            nnue,
                             search_data,
                             move_gen,
                             zobrist,
@@ -542,7 +548,7 @@ impl Searcher {
                             true,
                             prev_pv,
                             pos,
-                            evaluator,
+                            nnue,
                             search_data,
                             move_gen,
                             zobrist,
@@ -563,7 +569,7 @@ impl Searcher {
                                 false,
                                 prev_pv,
                                 pos,
-                                evaluator,
+                                nnue,
                                 search_data,
                                 move_gen,
                                 zobrist,
@@ -576,6 +582,7 @@ impl Searcher {
 
                 search_data.board_hash_history.pop();
                 pos.unmake_move(mov, zobrist);
+                nnue.undo_efficient_update(mov);
 
                 if new_eval.abs() == EVAL_QUIT {
                     return EVAL_QUIT;
@@ -625,6 +632,7 @@ impl Searcher {
         let use_quiescence = self.search_config.quiescence;
         let log_uci_diagnostics = self.search_config.log_uci_diagnostics;
         let pos: &mut Position = &mut self.positions[idx];
+        let mut nnue = Nnue::embedded(&pos.board);
         let search_data: &mut SearchData = &mut self.search_data[idx];
         let mut previous_score: Option<i16> = None;
         let mut best_move_repeats = 0;
@@ -655,7 +663,7 @@ impl Searcher {
                 let attempt_start = search_data.positions_searched;
                 let eval = inner(
                     td as i16, 0, td, alpha, beta, use_quiescence, true, true, false,
-                    &prev_pv, pos, &self.evaluator, search_data, move_gen, zobrist, control, &mut self.tt,
+                    &prev_pv, pos, &mut nnue, search_data, move_gen, zobrist, control, &mut self.tt,
                 );
                 if eval == EVAL_QUIT || (alpha < eval && eval < beta) {
                     break (eval, attempt_start);
@@ -745,7 +753,7 @@ impl Searcher {
         is_pv_node: bool,
         razor_eval: Option<i16>,
         pos: &mut Position,
-        evaluator: &Evaluator,
+        nnue: &mut Nnue,
         search_data: &mut SearchData,
         move_gen: &MoveGen,
         zobrist: &Zobrist,
@@ -792,9 +800,7 @@ impl Searcher {
         let (old_alpha, old_beta) = (alpha, beta);
         let mut eval = EVAL_INIT;
         if !in_check {
-            eval = razor_eval.unwrap_or_else(|| {
-                evaluator.eval(pos.board.pieces, pos.board.turn, pos.board.late_game_phase)
-            });
+            eval = razor_eval.unwrap_or_else(|| nnue_score(nnue, pos.board.turn));
             if s == e {
                 return eval;
             }
@@ -834,6 +840,7 @@ impl Searcher {
             primary_selection = NULL_MOVE;
 
             pos.make_move(mov, true, false, true, move_gen, zobrist);
+            nnue.efficient_update(mov);
             search_data.board_hash_history.push(pos.zhash);
 
             let new_eval = -Self::quiescence(
@@ -843,7 +850,7 @@ impl Searcher {
                 is_pv_node,
                 None,
                 pos,
-                evaluator,
+                nnue,
                 search_data,
                 move_gen,
                 zobrist,
@@ -853,6 +860,7 @@ impl Searcher {
 
             search_data.board_hash_history.pop();
             pos.unmake_move(mov, zobrist);
+            nnue.undo_efficient_update(mov);
 
             if new_eval.abs() == EVAL_QUIT {
                 return EVAL_QUIT;

@@ -1,3 +1,6 @@
+## Current net
+10 epochs on 5 million fen | eval pair pilot dataset generated with self-play on 2.0 release with static depth searches at depth 6.
+
 # NNUE training
 
 Install TensorFlow with `python3 -m pip install tensorflow`.
@@ -29,7 +32,11 @@ The 789,508-byte output contains little-endian signed 32-bit integers in
 | Output weights | 512 | 256 mover lanes followed by 256 opponent lanes |
 | Output bias | 1 | Scalar |
 
-Pass the exported bytes and starting `Board` to `Nnue::from_bytes`.
+UCI search, `bench`, and `datagen` use the embedded `src/nnue/network.nnue`.
+Replace that file with a new export and rebuild to change the weights.
+
+To load an export directly in Rust, pass the bytes and starting `Board` to
+`Nnue::from_bytes`.
 
 ```rust
 use rusty_engine::nnue::nnue::Nnue;
@@ -40,8 +47,7 @@ let network = Nnue::from_bytes(&bytes, board)?;
 
 `Nnue::from_bytes` validates the file length and accumulator bounds. The trainer
 applies the Rust inference scales before writing the file. `Nnue::new` accepts
-the four parameter groups directly. Search and datagen use the handcrafted
-evaluator.
+the four parameter groups directly.
 
 The trainer tests and exporter parity test require TensorFlow in `python3`.
 Run both from the repository root.

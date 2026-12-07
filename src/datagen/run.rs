@@ -14,10 +14,10 @@ mod publish;
 use super::openings::{self, Opening, Pool, Sampler};
 use crate::repr::{_move, move_gen::MoveGen, position::Position, types::VERSION};
 use crate::search::{
-    eval::MATE_BOUND,
     search_config::{SearchConfig, SearchMode},
     searcher::{Searcher, MAX_SEARCH_DEPTH},
     tt::DEFAULT_TT_SIZE_MB,
+    MATE_BOUND,
 };
 use crate::utils::zobrist::Zobrist;
 
