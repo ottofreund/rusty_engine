@@ -10,8 +10,9 @@ endif
 
 .PHONY: all clean
 
+all: override export RUSTFLAGS += -C target-cpu=native
 all:
-	$(CC) rustc --release --bin $(BIN) -- -C target-cpu=native --emit link="$(OUTPUT)"
+	$(CC) rustc --release --bin $(BIN) -- --emit link="$(OUTPUT)"
 
 clean:
 	$(CC) clean
