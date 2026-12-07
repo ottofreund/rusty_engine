@@ -1075,39 +1075,36 @@ pub fn pseudolegal_pawn(
         enemy_occupied = board.white_occupation;
     }
     //add attacking moves
-    let mut characteristic_attacks: u64 = move_gen.attack_bbs[pawn_piece_idx][from as usize]; //bitboard
+    let mut characteristic_attacks: u64 =
+        move_gen.attack_bbs[pawn_piece_idx][from as usize] & enemy_occupied;
     while characteristic_attacks != 0 {
-        //check each attack
         let attack_sqr: u32 = bitboard::pop_lsb(&mut characteristic_attacks);
-        if bitboard::contains_square(enemy_occupied, attack_sqr) {
-            //is pseudolegal
-            if is_promotion {
-                if in_search && !in_perft_debug {
-                    add_search_promotions(
-                        from,
-                        attack_sqr,
-                        true,
-                        mover,
-                        move_arr,
-                        move_arr_s_idx + added,
-                    );
-                    added += 2;
-                } else {
-                    add_all_promotions(
-                        from,
-                        attack_sqr,
-                        true,
-                        mover,
-                        move_arr,
-                        move_arr_s_idx + added,
-                    );
-                    added += 4;
-                }
+        if is_promotion {
+            if in_search && !in_perft_debug {
+                add_search_promotions(
+                    from,
+                    attack_sqr,
+                    true,
+                    mover,
+                    move_arr,
+                    move_arr_s_idx + added,
+                );
+                added += 2;
             } else {
-                move_arr[move_arr_s_idx + added] =
-                    _move::create(from, attack_sqr, true, mover, pawn_piece_idx as u32);
-                added += 1;
+                add_all_promotions(
+                    from,
+                    attack_sqr,
+                    true,
+                    mover,
+                    move_arr,
+                    move_arr_s_idx + added,
+                );
+                added += 4;
             }
+        } else {
+            move_arr[move_arr_s_idx + added] =
+                _move::create(from, attack_sqr, true, mover, pawn_piece_idx as u32);
+            added += 1;
         }
     }
     if noisy_only && !is_promotion {
