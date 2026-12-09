@@ -54,25 +54,13 @@ impl Nnue {
         let out_bias = words.next().unwrap();
 
         let accumulator = Accumulator::new(hl_weights, hl_biases)?;
-        let output_weight_sum: i64 = out_weights.iter().map(|&w| i64::from(w).abs()).sum();
-        if i64::from(HIDDEN_SCALE) * output_weight_sum + i64::from(out_bias).abs()
-            > i64::from(i32::MAX)
-        {
-            return Err("NNUE output accumulator may overflow");
-        }
-
-        Ok(Self::with_pieces(
-            accumulator,
-            out_weights,
-            out_bias,
-            pieces,
-        ))
+        Self::with_pieces(accumulator, out_weights, out_bias, pieces)
     }
 
     /// Expects hidden parameters, output weights, and output bias rounded after
     /// multiplying by `HIDDEN_SCALE`, `OUTPUT_WEIGHT_SCALE`, and `OUTPUT_SCALE`, respectively.
     /// Output weights use mover-relative training targets and read the mover's lanes first.
-    /// Panics if the hidden parameters could overflow an accumulator lane.
+    /// Panics if the parameter counts, output weights, or accumulator bounds are invalid.
     pub fn new(
         hl_weights: Vec<i32>,
         hl_biases: [i32; HL_SIZE],
@@ -82,7 +70,7 @@ impl Nnue {
     ) -> Self {
         assert_eq!(hl_weights.len(), HIDDEN_WEIGHTS, "first-layer weights");
         let accumulator = Accumulator::new(hl_weights, hl_biases).unwrap();
-        Self::with_pieces(accumulator, out_weights, out_bias, board.pieces)
+        Self::with_pieces(accumulator, out_weights, out_bias, board.pieces).unwrap()
     }
 
     fn with_pieces(
@@ -90,19 +78,15 @@ impl Nnue {
         out_weights: Vec<i32>,
         out_bias: i32,
         pieces: [u64; 12],
-    ) -> Self {
+    ) -> Result<Self, &'static str> {
         assert_eq!(out_weights.len(), 2 * HL_SIZE, "output weights");
         let mut network = Self {
             accumulator,
             descendants: Vec::new(),
-            output: Output {
-                cached: None,
-                weights: out_weights.into(),
-                bias: out_bias,
-            },
+            output: Output::new(out_weights, out_bias)?,
         };
         network.add_pieces(pieces);
-        network
+        Ok(network)
     }
 
     fn add_pieces(&mut self, pieces: [u64; 12]) {

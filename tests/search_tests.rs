@@ -216,7 +216,7 @@ fn depth_one_pv_futility_preserves_alpha_improvement() {
     let entry = searcher.tt.probe(key).expect("missing PV child TT entry");
     assert!(entry.bound_type() == TTEntryType::Exact);
     assert_eq!(_move::to_string(entry.best_move, true), "g7h6");
-    assert_eq!(TranspositionTable::score_from_tt(entry.score, 3), 605);
+    assert_eq!(TranspositionTable::score_from_tt(entry.score, 3), 603);
 }
 
 #[test]

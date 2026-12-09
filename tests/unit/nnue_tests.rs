@@ -36,27 +36,80 @@ fn weight_loader_checks_accumulator_bounds() {
             let offset = word * size_of::<i32>();
             bytes[offset..offset + size_of::<i32>()].copy_from_slice(&value.to_le_bytes());
         }
-        Nnue::from_bytes(&bytes, board.clone()).err()
+        Nnue::from_bytes(&bytes, board.clone())
     };
     let hidden_weight = (HIDDEN_WEIGHTS - 1, -(i32::from(i16::MAX) / 64));
     let hidden_bias = HIDDEN_WEIGHTS + HL_SIZE - 1;
-    assert_eq!(load(&[hidden_weight, (hidden_bias, 63)]), None);
+    assert!(load(&[hidden_weight, (hidden_bias, 63)]).is_ok());
     assert_eq!(
-        load(&[hidden_weight, (hidden_bias, 64)]),
+        load(&[hidden_weight, (hidden_bias, 64)]).err(),
         Some("NNUE hidden accumulator may overflow")
     );
+
     let output_start = HIDDEN_WEIGHTS + HL_SIZE;
-    let output_weight = (output_start, i32::MAX / HIDDEN_SCALE);
+    for sign in [1, -1] {
+        let mut network = load(&[
+            (output_start, sign * 66_446),
+            (HIDDEN_WEIGHTS, HIDDEN_SCALE),
+        ])
+        .unwrap();
+        assert_eq!(network.get_output(board.turn, &[]), sign * (256 * 255 / 63));
+        assert_eq!(
+            load(&[(output_start, sign * 66_447)]).err(),
+            Some("NNUE output weight magnitude exceeds 255 after requantization")
+        );
+    }
+
     let output_bias = output_start + 2 * HL_SIZE;
-    assert_eq!(load(&[output_weight, (output_bias, -255)]), None);
-    assert_eq!(
-        load(&[output_weight, (output_start + HL_SIZE, -1)]),
-        Some("NNUE output accumulator may overflow")
+    for bias in [i32::MIN, i32::MAX] {
+        assert!(load(&[(output_bias, bias)]).is_ok());
+    }
+}
+
+#[test]
+#[should_panic(expected = "NNUE output weight magnitude exceeds 255 after requantization")]
+fn constructor_rejects_out_of_range_output_weights() {
+    Nnue::new(
+        vec![0; HIDDEN_WEIGHTS],
+        [0; HL_SIZE],
+        vec![66_447; 2 * HL_SIZE],
+        0,
+        Board::default_board(&MoveGen::init()),
     );
-    assert_eq!(
-        load(&[(output_bias, i32::MIN)]),
-        Some("NNUE output accumulator may overflow")
+}
+
+#[test]
+fn requantized_output_matches_reference() {
+    let mut weights = (0..2 * HL_SIZE as i32)
+        .map(|lane| (lane % 511 - 255) * 260)
+        .collect::<Vec<_>>();
+    weights[..4].copy_from_slice(&[8192, -8192, 24_576, -24_576]);
+    let mut nnue = Nnue::new(
+        vec![0; HIDDEN_WEIGHTS],
+        [0; HL_SIZE],
+        weights,
+        -24_576,
+        Board::default_board(&MoveGen::init()),
     );
+    assert_eq!(&nnue.output.weights[..4], &[32, -32, 94, -94]);
+    assert_eq!(nnue.output.bias, -94);
+
+    let activations = [i16::MIN, -1, 0, 1, 255, 256, 257, i16::MAX];
+    let lanes = std::array::from_fn(|side| {
+        std::array::from_fn(|lane| activations[(lane + side * 3) % activations.len()])
+    });
+    for side in [WHITE, BLACK] {
+        let mover_first = lanes[side as usize]
+            .iter()
+            .chain(&lanes[opposite_turn(side) as usize]);
+        let reference = mover_first.zip(nnue.output.weights.iter()).fold(
+            i64::from(nnue.output.bias),
+            |sum, (&lane, &weight)| {
+                sum + i64::from(lane).clamp(0, i64::from(HIDDEN_SCALE)) * i64::from(weight)
+            },
+        );
+        assert_eq!(i64::from(nnue.output.value(&lanes, side)), reference / 63);
+    }
 }
 
 #[test]
@@ -89,7 +142,7 @@ with TemporaryDirectory() as directory:
     );
 
     let move_gen = MoveGen::init();
-    for (mover, expected) in [("w", 75), ("b", -75)] {
+    for (mover, expected) in [("w", 76), ("b", -73)] {
         let fen = format!("4k3/8/3p4/8/2N5/8/8/4K3 {mover} - - 0 1");
         let board = fen_to_board(fen, &move_gen).unwrap();
         let turn = board.turn;
@@ -132,22 +185,22 @@ fn output_uses_the_movers_perspective_first() {
     black[..3].copy_from_slice(&[27, 5, -11]);
     assert_eq!(nnue.accumulator.values[WHITE as usize], white);
     assert_eq!(nnue.accumulator.values[BLACK as usize], black);
-    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
-    assert_eq!(nnue.get_output(BLACK, &[]), 5);
-    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
-    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1, "cached score");
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -2);
+    assert_eq!(nnue.get_output(BLACK, &[]), 4);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -2);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -2, "cached score");
 
     pos.make_null_move(&move_gen, &zobrist);
     assert_eq!(pos.board.turn, BLACK);
-    assert_eq!(nnue.get_output(pos.board.turn, &pos.played_moves_stack), 5);
+    assert_eq!(nnue.get_output(pos.board.turn, &pos.played_moves_stack), 4);
     assert_eq!(nnue.descendants.as_slice(), &[nnue.accumulator.values]);
 
     pos.unmake_null_move();
     nnue.rewind(pos.played_moves_stack.len());
     assert!(nnue.descendants.is_empty());
     assert_eq!(pos.board.turn, WHITE);
-    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
-    assert_eq!(nnue.get_output(BLACK, &[]), 5);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -2);
+    assert_eq!(nnue.get_output(BLACK, &[]), 4);
 }
 
 fn check_move_tree(
@@ -190,7 +243,8 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
         out_weights,
         out_bias,
         [0; 12],
-    );
+    )
+    .unwrap();
     let rebuild = |board: &Board| {
         let mut network = template.clone();
         network.add_pieces(board.pieces);
