@@ -48,9 +48,10 @@ let bytes = std::fs::read("network.nnue")?;
 let network = Nnue::from_bytes(&bytes, board)?;
 ```
 
-`Nnue::from_bytes` validates the file length and accumulator bounds. The trainer
-applies the Rust inference scales before writing the file. `Nnue::new` accepts
-the four parameter groups directly.
+`Nnue::from_bytes` validates the file length and accumulator bounds. Inference
+uses 16-bit hidden weights and lanes and a 32-bit output sum. The trainer
+applies the Rust inference scales and checks those bounds before writing the
+file. `Nnue::new` accepts the four parameter groups directly.
 
 The trainer tests and exporter parity test require TensorFlow in `python3`.
 Run both from the repository root.

@@ -38,7 +38,7 @@ fn weight_loader_checks_accumulator_bounds() {
         }
         Nnue::from_bytes(&bytes, board.clone()).err()
     };
-    let hidden_weight = (HIDDEN_WEIGHTS - 1, -(i32::MAX / 64));
+    let hidden_weight = (HIDDEN_WEIGHTS - 1, -(i32::from(i16::MAX) / 64));
     let hidden_bias = HIDDEN_WEIGHTS + HL_SIZE - 1;
     assert_eq!(load(&[hidden_weight, (hidden_bias, 63)]), None);
     assert_eq!(
@@ -126,9 +126,9 @@ fn output_uses_the_movers_perspective_first() {
         pos.board.clone(),
     );
 
-    let mut white = hl_biases;
+    let mut white = hl_biases.map(|bias| bias as i16);
     white[..3].copy_from_slice(&[15, -7, 309]);
-    let mut black = hl_biases;
+    let mut black = hl_biases.map(|bias| bias as i16);
     black[..3].copy_from_slice(&[27, 5, -11]);
     assert_eq!(nnue.accumulator.values[WHITE as usize], white);
     assert_eq!(nnue.accumulator.values[BLACK as usize], black);
@@ -188,14 +188,16 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
     let out_weights: Vec<i32> = (1..=2 * HL_SIZE as i32).collect();
     let out_bias = -11;
 
+    let template = Nnue::with_pieces(
+        Accumulator::new(hl_weights, hl_biases).unwrap(),
+        out_weights,
+        out_bias,
+        [0; 12],
+    );
     let rebuild = |board: &Board| {
-        Nnue::new(
-            hl_weights.clone(),
-            hl_biases,
-            out_weights.clone(),
-            out_bias,
-            board.clone(),
-        )
+        let mut network = template.clone();
+        network.add_pieces(board.pieces);
+        network
     };
     let check = |nnue: &mut Nnue, board: &Board, mov: u32, direction: &str| {
         let mut rebuilt = rebuild(board);

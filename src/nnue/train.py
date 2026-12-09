@@ -113,11 +113,12 @@ def export(model, output):
     output_weights = np.rint(output_weights.ravel().astype(np.float64) * output_weight_scale)
     output_bias = np.rint(output_bias.astype(np.float64) * output_scale)
 
-    limit = np.iinfo(np.int32).max
     hidden_bound = 64 * np.abs(weights).max(axis=0) + np.abs(biases)
+    if not np.all(hidden_bound <= np.iinfo(np.int16).max):
+        raise ValueError("quantized network may overflow the Rust i16 hidden accumulator")
     output_bound = HIDDEN_SCALE * np.abs(output_weights).sum() + np.abs(output_bias[0])
-    if not (np.all(hidden_bound <= limit) and output_bound <= limit):
-        raise ValueError("quantized network may overflow the Rust i32 accumulators")
+    if not output_bound <= np.iinfo(np.int32).max:
+        raise ValueError("quantized network may overflow the Rust i32 output accumulator")
 
     data = np.concatenate((weights.ravel(), biases, output_weights, output_bias))
     with output.open("xb") as file:

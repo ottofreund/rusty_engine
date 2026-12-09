@@ -16,7 +16,7 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn value(&mut self, unactivated_in: &[[i32; HL_SIZE]; 2], side_to_move: u32) -> i32 {
+    pub fn value(&mut self, unactivated_in: &[[i16; HL_SIZE]; 2], side_to_move: u32) -> i32 {
         if let Some((side, value)) = self.cached {
             if side == side_to_move {
                 return value;
@@ -30,7 +30,7 @@ impl Output {
             (opposite_turn(side_to_move), opponent_weights),
         ] {
             for (&lane, &weight) in unactivated_in[side as usize].iter().zip(weights) {
-                sum += Nnue::activate(lane) * weight;
+                sum += Nnue::activate(i32::from(lane)) * weight;
             }
         }
         let score = sum / OUTPUT_SCALE;

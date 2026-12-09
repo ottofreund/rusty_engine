@@ -57,30 +57,16 @@ impl Nnue {
         let out_weights: Vec<_> = words.by_ref().take(2 * HL_SIZE).collect();
         let out_bias = words.next().unwrap();
 
-        let mut max_weights = [0; HL_SIZE];
-        for feature in hl_weights.chunks_exact(HL_SIZE) {
-            for (max_weight, &weight) in max_weights.iter_mut().zip(feature) {
-                *max_weight = (*max_weight).max(i64::from(weight).abs());
-            }
-        }
-        let limit = i64::from(i32::MAX);
-        // The exporter bounds each lane by one active feature per square.
-        if max_weights
-            .into_iter()
-            .zip(hl_biases)
-            .any(|(weight, bias)| 64 * weight + i64::from(bias).abs() > limit)
-        {
-            return Err("NNUE hidden accumulator may overflow");
-        }
-
+        let accumulator = Accumulator::new(hl_weights, hl_biases)?;
         let output_weight_sum: i64 = out_weights.iter().map(|&w| i64::from(w).abs()).sum();
-        if i64::from(HIDDEN_SCALE) * output_weight_sum + i64::from(out_bias).abs() > limit {
+        if i64::from(HIDDEN_SCALE) * output_weight_sum + i64::from(out_bias).abs()
+            > i64::from(i32::MAX)
+        {
             return Err("NNUE output accumulator may overflow");
         }
 
         Ok(Self::with_pieces(
-            hl_weights,
-            hl_biases,
+            accumulator,
             out_weights,
             out_bias,
             pieces,
@@ -90,6 +76,7 @@ impl Nnue {
     /// Expects hidden parameters, output weights, and output bias rounded after
     /// multiplying by `HIDDEN_SCALE`, `OUTPUT_WEIGHT_SCALE`, and `OUTPUT_SCALE`, respectively.
     /// Output weights use mover-relative training targets and read the mover's lanes first.
+    /// Panics if the hidden parameters could overflow an accumulator lane.
     pub fn new(
         hl_weights: Vec<i32>,
         hl_biases: [i32; HL_SIZE],
@@ -97,23 +84,20 @@ impl Nnue {
         out_bias: i32,
         board: Board,
     ) -> Self {
-        Self::with_pieces(hl_weights, hl_biases, out_weights, out_bias, board.pieces)
+        assert_eq!(hl_weights.len(), HIDDEN_WEIGHTS, "first-layer weights");
+        let accumulator = Accumulator::new(hl_weights, hl_biases).unwrap();
+        Self::with_pieces(accumulator, out_weights, out_bias, board.pieces)
     }
 
     fn with_pieces(
-        hl_weights: Vec<i32>,
-        hl_biases: [i32; HL_SIZE],
+        accumulator: Accumulator,
         out_weights: Vec<i32>,
         out_bias: i32,
         pieces: [u64; 12],
     ) -> Self {
-        assert_eq!(hl_weights.len(), HIDDEN_WEIGHTS, "first-layer weights");
         assert_eq!(out_weights.len(), 2 * HL_SIZE, "output weights");
         let mut network = Self {
-            accumulator: Accumulator {
-                values: [hl_biases; 2],
-                weights: hl_weights.into(),
-            },
+            accumulator,
             output: Output {
                 cached: None,
                 weights: out_weights.into(),
@@ -203,17 +187,10 @@ impl Nnue {
         self.output.value(&self.accumulator.values, side_to_move)
     }
 
-    const CRELU_MIN: i32 = 0;
     #[inline]
     /// CReLU
     pub fn activate(v: i32) -> i32 {
-        if v < Self::CRELU_MIN {
-            return Self::CRELU_MIN;
-        } else if v > HIDDEN_SCALE {
-            return HIDDEN_SCALE;
-        } else {
-            return v;
-        }
+        v.clamp(0, HIDDEN_SCALE)
     }
 }
 

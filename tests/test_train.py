@@ -73,6 +73,20 @@ class TrainerTests(unittest.TestCase):
                     np.testing.assert_array_equal(inputs[i], inputs[0])
                     np.testing.assert_array_equal(targets[i], targets[0])
 
+    def test_export_rejects_hidden_accumulator_overflow(self):
+        model = fixture_model()
+        hidden = model.get_layer("hidden")
+        weights, biases = hidden.get_weights()
+        weights[90, 0] = 511 / 256
+        biases[0] = 64 / 256
+        hidden.set_weights([weights, biases])
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "network.nnue"
+            with self.assertRaisesRegex(ValueError, "i16 hidden accumulator"):
+                export(model, output)
+            self.assertFalse(output.exists())
+
     def test_invalid_result_identifies_the_row(self):
         with tempfile.TemporaryDirectory() as directory:
             dataset = Path(directory) / "positions.txt"
