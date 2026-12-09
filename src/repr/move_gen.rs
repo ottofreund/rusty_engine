@@ -472,6 +472,7 @@ impl MoveGen {
     ///4. If !**keep_protected**, remove "eating own piece" moves by binary ANDing with !own_occupation <br>
     ///5. If **targets_only** just return targets bitboard.
     ///6. Else Pop-lsb 1-by-1 and make move and add to **move_arr** until none left. Returns number of moves added
+    #[inline(always)]
     pub fn pseudolegal_for(
         &self,
         from: u32,
@@ -1039,6 +1040,7 @@ pub fn add_en_passant(
 /// if **in_search**, only queen and knight promotions are generated <br>
 /// returns number of moves added <br>
 /// NO EN PASSANT
+#[inline(always)]
 pub fn pseudolegal_pawn(
     from: u32,
     mover: u32,
