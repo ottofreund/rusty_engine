@@ -1040,6 +1040,7 @@ pub fn add_en_passant(
 /// if **in_search**, only queen and knight promotions are generated <br>
 /// returns number of moves added <br>
 /// NO EN PASSANT
+#[inline(always)]
 pub fn pseudolegal_pawn(
     from: u32,
     mover: u32,
