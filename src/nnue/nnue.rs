@@ -2,15 +2,10 @@ use std::{mem::size_of, sync::OnceLock};
 
 use crate::{
     nnue::{
-        accumulator::{Accumulator, HL_SIZE},
+        accumulator::{Accumulator, HiddenValues, HL_SIZE},
         output::Output,
     },
-    repr::{
-        _move,
-        bitboard::pop_lsb,
-        board::Board,
-        types::{B_PAWN_U, B_ROOK_U, W_PAWN_U, W_ROOK_U},
-    },
+    repr::{_move, bitboard::pop_lsb, board::Board},
 };
 
 pub const INPUT_SIZE: usize = 768;
@@ -23,6 +18,7 @@ const WEIGHT_BYTES: usize = (HIDDEN_WEIGHTS + 3 * HL_SIZE + 1) * size_of::<i32>(
 #[derive(Clone)]
 pub struct Nnue {
     accumulator: Accumulator,
+    descendants: Vec<HiddenValues>,
     output: Output,
 }
 
@@ -98,6 +94,7 @@ impl Nnue {
         assert_eq!(out_weights.len(), 2 * HL_SIZE, "output weights");
         let mut network = Self {
             accumulator,
+            descendants: Vec::new(),
             output: Output {
                 cached: None,
                 weights: out_weights.into(),
@@ -116,75 +113,29 @@ impl Nnue {
         }
     }
 
-    pub fn efficient_update(&mut self, mov: u32) {
-        self.update_move::<false>(mov);
+    /// Rewinds to a ply relative to the initialized board.
+    #[inline]
+    pub fn rewind(&mut self, ply: usize) {
+        if self.descendants.len() > ply {
+            self.descendants.truncate(ply);
+            self.output.cached = None;
+        }
     }
 
-    /// Reverses the last applied move using the same move encoding.
-    pub fn undo_efficient_update(&mut self, mov: u32) {
-        self.update_move::<true>(mov);
-    }
-
-    fn update_move<const UNDO: bool>(&mut self, mov: u32) {
-        if mov == _move::NULL_MOVE {
-            return;
-        }
-        let from: usize = _move::get_init(mov) as usize;
-        let to: usize = _move::get_target(mov) as usize;
-        let moved_piece: usize = _move::get_moved_piece(mov) as usize;
-        let to_piece = if _move::is_promotion(mov) {
-            _move::get_promotion_piece(mov) as usize
-        } else {
-            moved_piece
-        };
-
-        if !UNDO {
-            self.accumulator
-                .move_piece((moved_piece, from), (to_piece, to));
-        }
-
-        if _move::is_eating(mov) {
-            let (eaten_piece, eaten_square) = if _move::is_en_passant(mov) {
-                if _move::is_white_move(mov) {
-                    (B_PAWN_U, to - 8)
-                } else {
-                    (W_PAWN_U, to + 8)
-                }
+    /// Evaluates moves from the initialized board. Rewind to the common parent before evaluating a sibling branch.
+    pub fn get_output(&mut self, side_to_move: u32, search_moves: &[u32]) -> i32 {
+        for &mov in &search_moves[self.descendants.len()..] {
+            let parent = self.descendants.last().unwrap_or(&self.accumulator.values);
+            let values = if mov == _move::NULL_MOVE {
+                *parent
             } else {
-                let piece = _move::eaten_piece(mov).expect("was eating but no piece") as usize;
-                (piece, to)
+                self.output.cached = None;
+                self.accumulator.after_move(parent, mov)
             };
-            if UNDO {
-                self.accumulator.add(eaten_piece, eaten_square);
-            } else {
-                self.accumulator.subtract(eaten_piece, eaten_square);
-            }
-        } else if _move::is_castle(mov) {
-            let rook = if _move::is_white_move(mov) {
-                W_ROOK_U
-            } else {
-                B_ROOK_U
-            };
-            let rook_from = _move::get_rook_from(mov);
-            let rook_to = _move::get_rook_to(mov);
-            let (from, to) = if UNDO {
-                (rook_to, rook_from)
-            } else {
-                (rook_from, rook_to)
-            };
-            self.accumulator.move_piece((rook, from), (rook, to));
+            self.descendants.push(values);
         }
-
-        // Restore special-move features before reversing the mover's changes.
-        if UNDO {
-            self.accumulator
-                .move_piece((to_piece, to), (moved_piece, from));
-        }
-        self.output.cached = None;
-    }
-
-    pub fn get_output(&mut self, side_to_move: u32) -> i32 {
-        self.output.value(&self.accumulator.values, side_to_move)
+        let values = self.descendants.last().unwrap_or(&self.accumulator.values);
+        self.output.value(values, side_to_move)
     }
 
     #[inline]

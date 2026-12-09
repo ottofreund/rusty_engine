@@ -7,7 +7,7 @@ use crate::{
     repr::{
         move_gen::MoveGen,
         position::Position,
-        types::{opposite_turn, BLACK, B_KNIGHT_U, WHITE, W_KNIGHT_U},
+        types::{opposite_turn, BLACK, B_KNIGHT_U, B_PAWN_U, WHITE, W_KNIGHT_U, W_PAWN_U},
     },
     utils::{
         fen_tool::{board_to_fen, fen_to_board, DEFAULT_FEN},
@@ -94,7 +94,7 @@ with TemporaryDirectory() as directory:
         let board = fen_to_board(fen, &move_gen).unwrap();
         let turn = board.turn;
         let mut network = Nnue::from_bytes(&output.stdout, board).unwrap();
-        assert_eq!(network.get_output(turn), expected);
+        assert_eq!(network.get_output(turn, &[]), expected);
     }
 }
 
@@ -132,24 +132,22 @@ fn output_uses_the_movers_perspective_first() {
     black[..3].copy_from_slice(&[27, 5, -11]);
     assert_eq!(nnue.accumulator.values[WHITE as usize], white);
     assert_eq!(nnue.accumulator.values[BLACK as usize], black);
-    assert_eq!(nnue.get_output(pos.board.turn), -1);
-    assert_eq!(nnue.get_output(BLACK), 5);
-    assert_eq!(nnue.get_output(pos.board.turn), -1);
-    assert_eq!(nnue.get_output(pos.board.turn), -1, "cached score");
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
+    assert_eq!(nnue.get_output(BLACK, &[]), 5);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1, "cached score");
 
-    let before = nnue.accumulator.values;
     pos.make_null_move(&move_gen, &zobrist);
-    nnue.efficient_update(_move::NULL_MOVE);
-    assert_eq!(nnue.accumulator.values, before);
     assert_eq!(pos.board.turn, BLACK);
-    assert_eq!(nnue.get_output(pos.board.turn), 5);
+    assert_eq!(nnue.get_output(pos.board.turn, &pos.played_moves_stack), 5);
+    assert_eq!(nnue.descendants.as_slice(), &[nnue.accumulator.values]);
 
     pos.unmake_null_move();
-    nnue.undo_efficient_update(_move::NULL_MOVE);
-    assert_eq!(nnue.accumulator.values, before);
+    nnue.rewind(pos.played_moves_stack.len());
+    assert!(nnue.descendants.is_empty());
     assert_eq!(pos.board.turn, WHITE);
-    assert_eq!(nnue.get_output(pos.board.turn), -1);
-    assert_eq!(nnue.get_output(BLACK), 5);
+    assert_eq!(nnue.get_output(pos.board.turn, &[]), -1);
+    assert_eq!(nnue.get_output(BLACK, &[]), 5);
 }
 
 fn check_move_tree(
@@ -158,20 +156,19 @@ fn check_move_tree(
     depth: usize,
     move_gen: &MoveGen,
     zobrist: &Zobrist,
-    check: &impl Fn(&mut Nnue, &Board, u32, &str),
+    check: &impl Fn(&mut Nnue, &Position, u32, &str),
 ) {
     let (start, end) = pos.search_move_bounds();
     for i in start..end {
         let mov = pos.move_arr[i];
         pos.make_move(mov, true, true, false, move_gen, zobrist);
-        nnue.efficient_update(mov);
-        check(nnue, &pos.board, mov, "make");
         if depth > 1 {
             check_move_tree(pos, nnue, depth - 1, move_gen, zobrist, check);
         }
+        check(nnue, pos, mov, "make");
         pos.unmake_move(mov, zobrist);
-        nnue.undo_efficient_update(mov);
-        check(nnue, &pos.board, mov, "undo");
+        nnue.rewind(pos.played_moves_stack.len());
+        check(nnue, pos, mov, "undo");
     }
 }
 
@@ -199,25 +196,50 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
         network.add_pieces(board.pieces);
         network
     };
-    let check = |nnue: &mut Nnue, board: &Board, mov: u32, direction: &str| {
+    let check = |nnue: &mut Nnue, pos: &Position, mov: u32, direction: &str| {
+        let board = &pos.board;
         let mut rebuilt = rebuild(board);
-        assert_eq!(
-            nnue.accumulator.values,
-            rebuilt.accumulator.values,
-            "{direction} {} at {}",
-            _move::to_string(mov, true),
-            board_to_fen(board),
-        );
         for side in [board.turn, opposite_turn(board.turn)] {
             assert_eq!(
-                nnue.get_output(side),
-                rebuilt.get_output(side),
+                nnue.get_output(side, &pos.played_moves_stack),
+                rebuilt.get_output(side, &[]),
                 "{direction} {} at {} for side {side}",
                 _move::to_string(mov, true),
                 board_to_fen(board),
             );
         }
+        assert_eq!(nnue.descendants.len(), pos.played_moves_stack.len());
+        assert_eq!(
+            *nnue.descendants.last().unwrap_or(&nnue.accumulator.values),
+            rebuilt.accumulator.values,
+            "{direction} {} at {}",
+            _move::to_string(mov, true),
+            board_to_fen(board),
+        );
     };
+
+    let mut pos = Position::default(&move_gen, &zobrist);
+    let mut nnue = rebuild(&pos.board);
+    for notation in ["e2e4", "e7e5", "g1f3"] {
+        let mov = pos
+            .legal_search_moves()
+            .iter()
+            .copied()
+            .find(|&mov| _move::to_string(mov, true) == notation)
+            .unwrap();
+        pos.make_move(mov, true, false, false, &move_gen, &zobrist);
+    }
+    let mov = *pos.played_moves_stack.last().unwrap();
+    pos.unmake_move(mov, &zobrist);
+    nnue.rewind(pos.played_moves_stack.len());
+
+    pos.make_null_move(&move_gen, &zobrist);
+    assert!(nnue.descendants.is_empty());
+    check(&mut nnue, &pos, _move::NULL_MOVE, "null with pending moves");
+    assert_eq!(nnue.descendants[2], nnue.descendants[1]);
+    pos.unmake_null_move();
+    nnue.rewind(pos.played_moves_stack.len());
+    check(&mut nnue, &pos, _move::NULL_MOVE, "undo null");
 
     for fen in [
         DEFAULT_FEN,
@@ -231,7 +253,7 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
     ] {
         let mut pos = Position::from(fen, &move_gen, &zobrist).unwrap();
         let mut nnue = rebuild(&pos.board);
-        nnue.get_output(opposite_turn(pos.board.turn));
+        nnue.get_output(opposite_turn(pos.board.turn), &[]);
         check_move_tree(&mut pos, &mut nnue, 2, &move_gen, &zobrist, &check);
     }
 
@@ -239,7 +261,7 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
     for _ in 0..8 {
         let mut pos = Position::default(&move_gen, &zobrist);
         let mut nnue = rebuild(&pos.board);
-        nnue.get_output(opposite_turn(pos.board.turn));
+        nnue.get_output(opposite_turn(pos.board.turn), &[]);
         for _ in 0..40 {
             let legal = pos.legal_search_moves();
             if legal.is_empty() {
@@ -247,13 +269,12 @@ fn incremental_updates_match_reconstruction_through_make_and_undo() {
             }
             let mov = legal[rng.random_range(0..legal.len())];
             pos.make_move(mov, true, false, false, &move_gen, &zobrist);
-            nnue.efficient_update(mov);
-            check(&mut nnue, &pos.board, mov, "make");
+            check(&mut nnue, &pos, mov, "make");
         }
         while let Some(&mov) = pos.played_moves_stack.last() {
             pos.unmake_move(mov, &zobrist);
-            nnue.undo_efficient_update(mov);
-            check(&mut nnue, &pos.board, mov, "undo");
+            nnue.rewind(pos.played_moves_stack.len());
+            check(&mut nnue, &pos, mov, "undo");
         }
     }
 }

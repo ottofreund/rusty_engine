@@ -48,11 +48,20 @@ fn depth_one_scores_match_nnue_rebuilt_from_child_boards() {
     let move_gen = MoveGen::init();
     let zobrist = Zobrist::default();
     let start = Position::default(&move_gen, &zobrist);
+    let mut after_a3 = start.clone();
+    let a3 = start
+        .legal_moves()
+        .iter()
+        .copied()
+        .find(|&mov| _move::to_string(mov, true) == "a2a3")
+        .unwrap();
+    after_a3.make_move(a3, false, false, false, &move_gen, &zobrist);
+    assert_eq!(after_a3.played_moves_stack, [a3]);
     let endgame = Position::from("4k3/pp6/8/8/8/8/6PP/4K3 b - - 0 1", &move_gen, &zobrist).unwrap();
     let mut searcher = Searcher::from(&start, false);
     searcher.search_config.log_uci_diagnostics = false;
     searcher.search_config.search_mode = SearchMode::StaticDepth(1);
-    for pos in [&start, &endgame] {
+    for pos in [&start, &after_a3, &endgame] {
         let expected = pos
             .legal_moves()
             .iter()
@@ -60,7 +69,7 @@ fn depth_one_scores_match_nnue_rebuilt_from_child_boards() {
                 let mut child = pos.clone();
                 child.make_move(mov, false, false, true, &move_gen, &zobrist);
                 assert!(child.legal_search_moves().is_empty());
-                -Nnue::embedded(&child.board).get_output(child.board.turn) as i16
+                -Nnue::embedded(&child.board).get_output(child.board.turn, &[]) as i16
             })
             .max()
             .unwrap();
