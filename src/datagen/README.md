@@ -5,10 +5,28 @@ cargo run --release -- datagen --run-dir .data/nnue-pilot-v2 --games 1000 --dept
   --workers 4 --seed 1 --book /path/to/8moves_v3.epd --book /path/to/Pohl.epd
 ```
 
-Datagen takes standard-chess FEN or EPD books. Omit `--book` to sample from the
-initial position. The opening pool is deduplicated and shuffled before sampling.
-Each start gets two random legal plies before self-play begins.
+Datagen takes standard-chess FEN or EPD books. Repeated `--book` options combine
+the books into one deduplicated, shuffled pool. With no book options, datagen
+samples from the initial position. Each start gets two random legal plies before
+self-play begins.
 Search scores come from the NNUE embedded in the engine binary.
+
+Use repeated `--book-share PERCENT FILE` options to assign game shares to books.
+Supply positive whole percentages that sum to 100 and use only one of the two
+book options.
+
+```sh
+cargo run --release -- datagen --run-dir .data/weighted --games 1000 \
+  --book-share 50 /path/to/A.epd --book-share 40 /path/to/B.epd --book-share 10 /path/to/C.epd
+```
+
+This run schedules 500, 400, and 100 completed games from the three books.
+Each book gets exactly its share whenever that yields a whole number of games.
+Fractional counts round up or down. Datagen prints the scheduled counts at
+startup. Each book has its own deduplicated, shuffled pool, so a shared opening
+can count for either book. Terminal openings are retried within the assigned
+book. Published training-row shares depend on game lengths, row filtering, and
+deduplication.
 
 Self-play defaults to depth 6. Choose one search limit with `--depth D` or
 `--soft-nodes N`. With a soft-node limit, each move starts at depth 1 with a
@@ -19,11 +37,12 @@ budget and uses its move and score, so the final count can exceed N.
 Start format 2 in a fresh run directory. The run directory holds
 `manifest.txt` and one file per finished game in
 `games/`. After Ctrl+C or SIGTERM, rerun the command with the same engine binary,
-book contents and order, seed, and search limit. You can change `--workers`.
+book contents, order, and shares, seed, and search limit. You can change `--workers`.
 Omit `--games` to use the saved target on resume or to default to 1,000 games
 for a new run. Pass a larger `--games` total to extend a run, including one
-that already published `positions.txt`. Use the same binary for the initial
-batch and every extension because its SHA-256 is part of the manifest.
+that already published `positions.txt`. Extending a run keeps the existing game
+assignments. Use the same binary for the initial batch and every extension
+because its SHA-256 is part of the manifest.
 
 Each game file begins with its start FEN, followed by `FEN | eval | result`
 rows. Positive centipawn evals favor White. Every row carries the game's

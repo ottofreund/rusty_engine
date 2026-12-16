@@ -28,9 +28,16 @@ use crate::utils::zobrist::Zobrist;
 
 const MAX_PLIES: usize = 200;
 const DEFAULT_GAMES: usize = 1000;
+const SHARE_SLOTS: usize = 100;
 pub(super) const USAGE: &str =
-    "Usage: rusty_engine datagen --run-dir DIR [--games N] [--depth 6 | --soft-nodes N] [--workers 4] [--seed 1] [--book FILE ...]\n\
+    "Usage: rusty_engine datagen --run-dir DIR [--games N] [--depth 6 | --soft-nodes N] [--workers 4] [--seed 1] [--book FILE ... | --book-share PERCENT FILE ...]\n\
+     --book-share percentages must be positive whole numbers that sum to 100.\n\
      --games defaults to 1000 for a new run and the saved target on resume.";
+
+struct Book {
+    path: PathBuf,
+    share: Option<usize>,
+}
 
 pub(super) struct Settings {
     dir: PathBuf,
@@ -38,7 +45,7 @@ pub(super) struct Settings {
     search_mode: SearchMode,
     workers: usize,
     seed: u64,
-    books: Vec<PathBuf>,
+    books: Vec<Book>,
 }
 
 impl Settings {
@@ -52,7 +59,7 @@ impl Settings {
             if flag == "--help" || flag == "-h" {
                 return Ok(None);
             }
-            if flag != "--book" && !flags.insert(flag.clone()) {
+            if !matches!(flag.as_str(), "--book" | "--book-share") && !flags.insert(flag.clone()) {
                 return Err(format!("Repeated datagen option {flag}"));
             }
             let value = args
@@ -78,7 +85,23 @@ impl Settings {
                 }
                 "--workers" => workers = value.parse().map_err(|_| invalid())?,
                 "--seed" => seed = value.parse().map_err(|_| invalid())?,
-                "--book" => books.push(PathBuf::from(value)),
+                "--book" => books.push(Book {
+                    path: PathBuf::from(value),
+                    share: None,
+                }),
+                "--book-share" => {
+                    let share = value.parse().map_err(|_| invalid())?;
+                    if !(1..=SHARE_SLOTS).contains(&share) {
+                        return Err(invalid());
+                    }
+                    let path = args
+                        .next()
+                        .ok_or_else(|| format!("Missing file for {flag}\n{USAGE}"))?;
+                    books.push(Book {
+                        path: PathBuf::from(path),
+                        share: Some(share),
+                    });
+                }
                 _ => return Err(format!("Unknown datagen option {flag}\n{USAGE}")),
             }
         }
@@ -87,6 +110,17 @@ impl Settings {
         }
         if games == Some(0) || workers == 0 {
             return Err("Games and workers must be positive".into());
+        }
+        let total_share: usize = books.iter().filter_map(|book| book.share).sum();
+        if total_share != 0 {
+            if books.iter().any(|book| book.share.is_none()) {
+                return Err("--book and --book-share are mutually exclusive".into());
+            }
+            if total_share != SHARE_SLOTS {
+                return Err(format!(
+                    "--book-share percentages must sum to 100, got {total_share}"
+                ));
+            }
         }
         Ok(Some(Self {
             dir: dir.ok_or_else(|| format!("Missing --run-dir\n{USAGE}"))?,
@@ -108,17 +142,18 @@ pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), Strin
 
     let move_gen = MoveGen::init();
     let zobrist = Zobrist::default();
-    let (sampler, manifest) = prepare_run(&settings, &move_gen)?;
+    let (samplers, manifest) = prepare_run(&settings, &move_gen)?;
     let (games, completed) = resume(dir, &games_dir, &manifest, settings.games)?;
     fs::create_dir_all(&games_dir).map_err(|error| disk_error(&games_dir, error))?;
 
+    samplers.report_schedule(games);
     let initial = completed.len();
     eprintln!("Datagen: {initial}/{games} games already complete");
     let count = AtomicUsize::new(initial);
     let queue = Mutex::new(GameQueue {
         next_id: 0,
         completed,
-        sampler,
+        samplers,
     });
     let workers = settings.workers.min(games - initial);
     thread::scope(|scope| {
@@ -165,7 +200,7 @@ pub(super) fn run(settings: Settings, stop: Arc<AtomicBool>) -> Result<(), Strin
     if done < games {
         return Err(format!(
             "Datagen interrupted with {done}/{games} games complete. \
-             Resume with the same engine, books, seed, and search limit. \
+             Resume with the same engine, books, shares, seed, and search limit. \
              Omit --games to use the saved target, or increase it to extend the run. \
              You can change --workers."
         ));
@@ -224,7 +259,7 @@ fn run_worker(
 struct GameQueue {
     next_id: usize,
     completed: HashSet<usize>,
-    sampler: Sampler,
+    samplers: BookSamplers,
 }
 
 impl GameQueue {
@@ -239,12 +274,81 @@ impl GameQueue {
             let id = self.next_id;
             self.next_id += 1;
             // Terminal rollouts consume pool entries, so advance the sampler for every game ID.
-            let opening = self.sampler.next(id as u64, move_gen, zobrist, stop)?;
+            let opening = self.samplers.next(id, move_gen, zobrist, stop)?;
             if !self.completed.contains(&id) {
                 return Ok(opening.map(|opening| (id, opening)));
             }
         }
         Ok(None)
+    }
+}
+
+enum BookSamplers {
+    Pooled(Sampler),
+    Weighted {
+        schedule: BookSchedule,
+        books: Vec<(PathBuf, Sampler)>,
+    },
+}
+
+impl BookSamplers {
+    fn next(
+        &mut self,
+        id: usize,
+        move_gen: &MoveGen,
+        zobrist: &Zobrist,
+        stop: &AtomicBool,
+    ) -> Result<Option<Opening>, String> {
+        match self {
+            Self::Pooled(sampler) => sampler.next(id as u64, move_gen, zobrist, stop),
+            Self::Weighted { schedule, books } => {
+                let (path, sampler) = &mut books[usize::from(schedule.slots[id % SHARE_SLOTS])];
+                sampler
+                    .next(id as u64, move_gen, zobrist, stop)
+                    .map_err(|error| format!("{}: {error}", path.display()))
+            }
+        }
+    }
+
+    fn report_schedule(&self, games: usize) {
+        if let Self::Weighted { schedule, books } = self {
+            let counts = schedule.counts(games);
+            for ((path, _), count) in books.iter().zip(counts) {
+                eprintln!("{}: {count}/{games} games scheduled", path.display());
+            }
+        }
+    }
+}
+
+struct BookSchedule {
+    slots: [u8; SHARE_SLOTS],
+}
+
+impl BookSchedule {
+    fn new(shares: &[usize]) -> Self {
+        let mut slots = [0; SHARE_SLOTS];
+        let mut assigned = [0; SHARE_SLOTS];
+        for (index, book) in slots.iter_mut().enumerate() {
+            // The first eligible slot is zero-indexed here. Equal deadlines retain CLI order.
+            let (selected, _) = shares
+                .iter()
+                .enumerate()
+                .filter(|&(book, &share)| assigned[book] * SHARE_SLOTS / share <= index)
+                .min_by_key(|&(book, &share)| ((assigned[book] + 1) * SHARE_SLOTS).div_ceil(share))
+                .expect("validated book shares have an eligible slot");
+            *book = selected as u8;
+            assigned[selected] += 1;
+        }
+        Self { slots }
+    }
+
+    fn counts(&self, games: usize) -> [usize; SHARE_SLOTS] {
+        let mut counts = [0; SHARE_SLOTS];
+        let (cycles, tail) = (games / SHARE_SLOTS, games % SHARE_SLOTS);
+        for (index, &book) in self.slots.iter().enumerate() {
+            counts[usize::from(book)] += cycles + usize::from(index < tail);
+        }
+        counts
     }
 }
 
@@ -346,7 +450,7 @@ fn training_row(opening: &Opening, legal_move: u32, score: i16) -> Option<(Strin
     Some((opening.fen(), white_score))
 }
 
-fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, String), String> {
+fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(BookSamplers, String), String> {
     let binary =
         std::env::current_exe().map_err(|err| format!("Could not locate engine: {err}"))?;
     let build = checksum(&fs::read(&binary).map_err(|error| disk_error(&binary, error))?);
@@ -371,34 +475,58 @@ fn prepare_run(settings: &Settings, move_gen: &MoveGen) -> Result<(Sampler, Stri
     ]
     .join("\n");
     let mut pool = Pool::default();
+    let mut shares = Vec::new();
+    let mut weighted = Vec::new();
     if settings.books.is_empty() {
         manifest.push_str("opening=startpos\n");
     }
     for (index, book) in settings.books.iter().enumerate() {
-        let bytes = fs::read(book).map_err(|error| disk_error(book, error))?;
+        let Book { path, share } = book;
+        let number = index + 1;
+        let bytes = fs::read(path).map_err(|error| disk_error(path, error))?;
         let digest = checksum(&bytes);
-        manifest.push_str(&format!("book_{}_sha256={digest}\n", index + 1));
-        let contents = std::str::from_utf8(&bytes).map_err(|error| disk_error(book, error))?;
+        manifest.push_str(&format!("book_{number}_sha256={digest}\n"));
+        let contents = std::str::from_utf8(&bytes).map_err(|error| disk_error(path, error))?;
         let stats = pool.add_book(contents, move_gen);
+        let overlap = if share.is_none() {
+            format!(", {} overlapping earlier books", stats.overlap)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "{}: {} valid, {} invalid, {} unique, {} overlapping earlier books",
-            book.display(),
+            "{}: {} valid, {} invalid, {} unique{overlap}",
+            path.display(),
             stats.valid,
             stats.invalid,
-            stats.unique,
-            stats.overlap
+            stats.unique
         );
         if stats.valid == 0 {
             return Err(format!(
                 "{}: book has no valid standard-chess positions",
-                book.display()
+                path.display()
+            ));
+        }
+        if let Some(share) = share {
+            manifest.push_str(&format!("book_{number}_share={share}\n"));
+            shares.push(*share);
+            weighted.push((
+                path.clone(),
+                std::mem::take(&mut pool).sampler(settings.seed),
             ));
         }
     }
-    if !settings.books.is_empty() {
-        eprintln!("Opening pool: {} unique positions", pool.len());
-    }
-    Ok((pool.sampler(settings.seed), manifest))
+    let samplers = if weighted.is_empty() {
+        if !settings.books.is_empty() {
+            eprintln!("Opening pool: {} unique positions", pool.len());
+        }
+        BookSamplers::Pooled(pool.sampler(settings.seed))
+    } else {
+        BookSamplers::Weighted {
+            schedule: BookSchedule::new(&shares),
+            books: weighted,
+        }
+    };
+    Ok((samplers, manifest))
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -566,6 +694,40 @@ fn disk_error(path: &Path, error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_schedule_assigns_exact_shares_and_breaks_ties_in_cli_order() {
+        let schedule = BookSchedule::new(&[50, 40, 10]);
+        assert_eq!(&schedule.slots[..10], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 2]);
+        assert_eq!(&schedule.counts(1_000)[..3], &[500, 400, 100]);
+        assert_eq!(&schedule.counts(107)[..3], &[54, 43, 10]);
+        assert_eq!(
+            BookSchedule::new(&[1; 100]).slots,
+            std::array::from_fn(|i| i as u8)
+        );
+    }
+
+    #[test]
+    fn book_schedule_rounds_each_share_at_every_partial_cycle() {
+        let mut small_shares = vec![1; 73];
+        small_shares.extend([9, 11, 7]);
+        for shares in [&[50, 40, 10][..], &small_shares] {
+            let schedule = BookSchedule::new(shares);
+            let mut observed = vec![0; shares.len()];
+            for id in 0..250 {
+                let games = id + 1;
+                observed[usize::from(schedule.slots[id % SHARE_SLOTS])] += 1;
+                for (&share, &count) in shares.iter().zip(&observed) {
+                    let scaled = games * share;
+                    assert!(
+                        (scaled / SHARE_SLOTS..=scaled.div_ceil(SHARE_SLOTS)).contains(&count),
+                        "{share}% of {games} games yielded {count}"
+                    );
+                }
+                assert_eq!(&schedule.counts(games)[..shares.len()], observed);
+            }
+        }
+    }
 
     #[test]
     fn game_result_uses_the_board_after_the_last_allowed_ply() {

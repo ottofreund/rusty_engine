@@ -60,14 +60,43 @@ fn genfens(count: usize, seed: u64, book: &str) -> Output {
         .unwrap()
 }
 
-fn datagen(dir: &Path, games: usize, depth: usize, workers: usize, book: &Path) -> Command {
+fn datagen_command(dir: &Path, depth: usize, workers: usize) -> Command {
     let mut cmd = Command::new(ENGINE);
     cmd.args(["datagen", "--run-dir"])
         .arg(dir)
-        .args(["--games", &games.to_string(), "--depth", &depth.to_string()])
-        .args(["--workers", &workers.to_string(), "--seed", "1", "--book"])
+        .args(["--depth", &depth.to_string()])
+        .args(["--workers", &workers.to_string(), "--seed", "1"]);
+    cmd
+}
+
+fn datagen(dir: &Path, games: usize, depth: usize, workers: usize, book: &Path) -> Command {
+    let mut cmd = datagen_command(dir, depth, workers);
+    cmd.args(["--games", &games.to_string(), "--book"])
         .arg(book);
     cmd
+}
+
+fn weighted_datagen(
+    dir: &Path,
+    games: Option<usize>,
+    workers: usize,
+    books: &[(usize, &Path)],
+) -> Output {
+    let mut cmd = datagen_command(dir, 1, workers);
+    if let Some(games) = games {
+        cmd.args(["--games", &games.to_string()]);
+    }
+    for (share, path) in books {
+        cmd.args(["--book-share", &share.to_string()]).arg(path);
+    }
+    cmd.output().unwrap()
+}
+
+fn file_snapshot(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        fs::read(path).unwrap(),
+        fs::metadata(path).unwrap().modified().unwrap(),
+    )
 }
 
 #[test]
@@ -162,6 +191,148 @@ fn datagen_hashes_book_bytes_with_an_empty_path() {
 }
 
 #[test]
+fn datagen_rejects_invalid_book_shares() {
+    let dir = TestDir::new();
+    for (args, message) in [
+        (&["--book-share"][..], "Missing value for --book-share"),
+        (&["--book-share", "100"], "Missing file for --book-share"),
+        (&["--book-share", "0", "A"], "Invalid --book-share"),
+        (&["--book-share", "-1", "A"], "Invalid --book-share"),
+        (&["--book-share", "50.5", "A"], "Invalid --book-share"),
+        (&["--book-share", "101", "A"], "Invalid --book-share"),
+        (&["--book-share", "99", "A"], "must sum to 100, got 99"),
+        (
+            &["--book-share", "60", "A", "--book-share", "50", "B"],
+            "must sum to 100, got 110",
+        ),
+        (
+            &["--book", "A", "--book-share", "100", "B"],
+            "--book and --book-share are mutually exclusive",
+        ),
+    ] {
+        failure(
+            datagen_command(&dir.0, 1, 1).args(args).output().unwrap(),
+            message,
+        );
+    }
+}
+
+#[test]
+fn datagen_book_share_exhaustion_reports_the_assigned_book_and_game() {
+    let dir = TestDir::new();
+    let usable = dir.0.join("rook.epd");
+    let terminal = dir.0.join("terminal.epd");
+    fs::write(&usable, format!("{ROOK} w - - 90 1\n")).unwrap();
+    fs::write(&terminal, "4k3/8/8/8/8/8/8/4K3 w - - 0 1\n").unwrap();
+    let run = dir.0.join("run");
+    failure(
+        weighted_datagen(&run, Some(2), 1, &[(50, &usable), (50, &terminal)]),
+        &format!(
+            "{}: Opening generation exhausted 128 attempts for game 1",
+            terminal.display()
+        ),
+    );
+    assert!(run.join("games/0.txt").is_file());
+    assert!(!run.join("games/1.txt").exists());
+}
+
+#[test]
+fn datagen_resumes_and_extends_book_shares_with_overlapping_openings() {
+    let dir = TestDir::new();
+    let [a, b, c] = ["A.epd", "B.epd", "C.epd"].map(|name| dir.0.join(name));
+    fs::write(
+        &a,
+        format!("{ROOK} w - - 90 11\n{ROOK} w - - 90 901\n{ROOK} b - - 90 21\n"),
+    )
+    .unwrap();
+    fs::write(
+        &b,
+        format!("4k3/8/8/8/8/8/8/4K3 w - - 0 1\n{ROOK} w - - 90 101\n{ROOK} b - - 90 111\n"),
+    )
+    .unwrap();
+    fs::write(&c, format!("{ROOK} w - - 90 201\n")).unwrap();
+    let books = [(50, a.as_path()), (40, b.as_path()), (10, c.as_path())];
+    let run = dir.0.join("run");
+    let game_file = |id| run.join("games").join(format!("{id}.txt"));
+    success(weighted_datagen(&run, Some(11), 1, &books));
+    let first_manifest = fs::read_to_string(run.join("manifest.txt")).unwrap();
+    let entries: Vec<_> = first_manifest.lines().collect();
+    for (index, (share, _)) in books.iter().enumerate() {
+        let book = index + 1;
+        assert!(entries.windows(2).any(|pair| {
+            pair[0].starts_with(&format!("book_{book}_sha256="))
+                && pair[1] == format!("book_{book}_share={share}")
+        }));
+    }
+
+    // Leave completed games on both sides of the gap so resume must replay them in order.
+    fs::remove_file(game_file(1)).unwrap();
+    let saved_games: Vec<_> = (0..11)
+        .filter(|&id| id != 1)
+        .map(|id| {
+            let path = game_file(id);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            let snapshot = file_snapshot(&path);
+            (path, snapshot)
+        })
+        .collect();
+    let resume = weighted_datagen(&run, None, 2, &books);
+    assert!(String::from_utf8_lossy(&resume.stderr).contains("10/11 games already complete"));
+    success(resume);
+    let extension = weighted_datagen(&run, Some(23), 3, &books);
+    let stderr = String::from_utf8_lossy(&extension.stderr);
+    assert!(stderr.contains("11/23 games already complete"));
+    for ((_, path), count) in books.iter().zip([12, 9, 2]) {
+        assert!(stderr.contains(&format!("{}: {count}/23 games scheduled", path.display())));
+    }
+    success(extension);
+    for (path, saved) in saved_games {
+        assert_eq!(file_snapshot(&path), saved);
+    }
+
+    let fresh = dir.0.join("fresh");
+    success(weighted_datagen(&fresh, Some(23), 2, &books));
+    let mut observed = [0; 3];
+    for id in 0..23 {
+        let game = fs::read_to_string(game_file(id)).unwrap();
+        assert_eq!(
+            game,
+            fs::read_to_string(fresh.join(format!("games/{id}.txt"))).unwrap()
+        );
+        let fullmove = game.lines().next().unwrap().rsplit_once(' ').unwrap().1;
+        observed[match fullmove {
+            "12" | "22" => 0,
+            "102" | "112" => 1,
+            "202" => 2,
+            _ => panic!("unexpected opening fullmove {fullmove} for game {id}"),
+        }] += 1;
+    }
+    assert_eq!(observed, [12, 9, 2]);
+    let publication = run.join("positions.txt");
+    let saved_publication = file_snapshot(&publication);
+    assert!(!saved_publication.0.is_empty());
+    assert_eq!(
+        saved_publication.0,
+        fs::read(fresh.join("positions.txt")).unwrap()
+    );
+
+    let manifest = run.join("manifest.txt");
+    let saved_manifest = file_snapshot(&manifest);
+    let changed = [(40, a.as_path()), (50, b.as_path()), (10, c.as_path())];
+    failure(
+        weighted_datagen(&run, Some(24), 1, &changed),
+        "expected book_1_share=50, got book_1_share=40",
+    );
+    assert_eq!(file_snapshot(&manifest), saved_manifest);
+    assert_eq!(file_snapshot(&publication), saved_publication);
+}
+
+#[test]
 fn datagen_soft_nodes_publishes_and_resumes_with_the_same_limit() {
     let dir = TestDir::new();
     let book = dir.0.join("rook.epd");
@@ -232,12 +403,7 @@ fn datagen_extends_a_published_run() {
     let original_manifest = fs::read_to_string(&manifest).unwrap();
     let original_positions = fs::read(&publication).unwrap();
     let game_files = ["games/0.txt", "games/1.txt"].map(|name| run.join(name));
-    let snapshot = |path: &Path| {
-        (
-            fs::read(path).unwrap(),
-            fs::metadata(path).unwrap().modified().unwrap(),
-        )
-    };
+    let snapshot = file_snapshot;
     let completed = game_files.each_ref().map(|path| {
         fs::File::options()
             .write(true)
