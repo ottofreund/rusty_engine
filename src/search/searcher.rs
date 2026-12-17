@@ -22,10 +22,7 @@ const EVAL_INIT: i16 = -i16::MAX;
 const EVAL_QUIT: i16 = 31111;
 const ASPIRATION_MIN_DEPTH: usize = 5;
 const ASPIRATION_DELTA: i16 = 32;
-const NULL_MOVE_REDUCTION: i16 = 3;
-const REVERSE_FUTILITY_MARGIN_PER_DEPTH: i16 = 95;
-const FUTILITY_BASE_MARGIN: i16 = 60;
-const FUTILITY_MARGIN_PER_DEPTH: i16 = 40;
+const REVERSE_FUTILITY_MARGIN_PER_DEPTH: i16 = 80;
 
 const PROMOTION_SCORE: i32 = 1_000;
 const EATING_MULTIPLIER: i32 = 7;
@@ -346,20 +343,28 @@ impl Searcher {
             }
 
             let in_check = pos.board.nof_checkers != 0;
+            let reduce = d >= 5 && tte.is_none() && !is_pv_node && !in_check;
+            let d = d - i16::from(reduce);
+            let depth = d as u8;
             let can_prune_with_quiescence = use_quiescence && ply > 0 && !in_check && alpha < MATE_BOUND;
             let null_move_allowed = !is_pv_node
-                && d > 1 + NULL_MOVE_REDUCTION
+                && d >= 4
                 && !in_check
                 && pos.last_target != NULL_MOVE
                 && beta.abs() < MATE_BOUND
                 && pos.board.half_move_clock < 96
                 && pos.board.has_non_pawn_material();
-            let can_prune_quiets = ply > 0 && !in_check && alpha >= 0 && beta < MATE_BOUND;
-            let static_eval = if can_prune_with_quiescence || null_move_allowed || can_prune_quiets {
+            let can_prune_quiets = !is_pv_node && !in_check && d <= 6
+                && alpha.abs() < MATE_BOUND && pos.board.half_move_clock < 90;
+            let need_eval = can_prune_with_quiescence || null_move_allowed || can_prune_quiets;
+            let static_eval = if need_eval {
                 nnue_score(nnue, pos.board.turn)
             } else {
                 0
             };
+
+            let improving = ply >= 2 && search_data.static_evals[ply - 2].is_some_and(|v| static_eval > v);
+            search_data.static_evals[ply] = need_eval.then_some(static_eval);
 
             if can_prune_with_quiescence {
                 if d <= 6
@@ -393,8 +398,10 @@ impl Searcher {
                 // A repetition must stay within the real moves after the pass.
                 let repetition_start = search_data.repetition_start;
                 search_data.repetition_start = search_data.board_hash_history.len();
+                let surplus = i32::from(static_eval) - i32::from(beta);
+                let reduction = 3 + d / 3 + (surplus / 200).min(3) as i16;
                 let null_eval = -inner(
-                    d - 1 - NULL_MOVE_REDUCTION,
+                    (d - reduction).max(1),
                     ply + 1,
                     target_d,
                     -beta,
@@ -420,13 +427,13 @@ impl Searcher {
                 }
                 if null_eval >= beta {
                     search_data.ab_cutoffs += 1;
-                    return beta;
+                    return if null_eval >= MATE_BOUND { beta } else { null_eval };
                 }
             }
 
-            let futility_pruning = can_prune_quiets
-                && static_eval <= alpha - (FUTILITY_BASE_MARGIN + FUTILITY_MARGIN_PER_DEPTH * (d - 1));
-            let mut check_info = None;
+            let futility_pruning = can_prune_quiets && d <= 4 && static_eval <= alpha - 90 * d;
+            let late_move_limit = (3 + d * d) as usize / if improving || d == 1 { 1 } else { 2 };
+            let mut skipped_quiets = false;
             let (old_alpha, old_beta) = (alpha, beta);
             let root_relative_d = target_d - ply.min(target_d); // LMR can change d
             let mut eval = EVAL_INIT;
@@ -449,32 +456,43 @@ impl Searcher {
             let mut end = e;
             let count_root_nodes = ply == 0 && control.soft_target.is_some();
             while i < end {
-                let mov: u32 =
-                    Searcher::partial_selection_sort(&mut pos.move_arr[i..end], primary_selection, secondary_selection, &mut only_bad_captures_left, move_gen, search_data, &pos.board);
-
-                // EVAL_INIT also keeps the first move in the search.
-                if futility_pruning
-                    && eval > -MATE_BOUND
-                    && !move_eq(mov, primary_selection)
-                    && !move_eq(mov, secondary_selection)
-                    && !is_eating(mov)
-                    && !is_promotion(mov)
-                    && !is_castle(mov)
+                if !skipped_quiets && eval > -MATE_BOUND
+                    && (futility_pruning || (can_prune_quiets && i - s >= late_move_limit))
                 {
-                    let info = check_info.get_or_insert_with(|| move_gen.check_info(&pos.board));
-                    if !move_gen.gives_check(&pos.board, info, mov) {
-                        // Keep the searched prefix intact for history updates.
-                        end -= 1;
-                        pos.move_arr.swap(i, end);
-                        continue;
+                    skipped_quiets = true;
+                    let info = move_gen.check_info(&pos.board);
+                    let mut j = i;
+                    while j < end {
+                        let mov = pos.move_arr[j];
+                        if !is_eating(mov) && !is_promotion(mov) && !is_castle(mov)
+                            && !move_eq(mov, primary_selection) && !move_eq(mov, secondary_selection)
+                            && !move_gen.gives_check(&pos.board, &info, mov)
+                        {
+                            end -= 1;
+                            pos.move_arr.swap(j, end);
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if i == end {
+                        break;
                     }
                 }
+                let mov: u32 =
+                    Searcher::partial_selection_sort(&mut pos.move_arr[i..end], primary_selection, secondary_selection, &mut only_bad_captures_left, move_gen, search_data, &pos.board);
 
                 if move_eq(mov, primary_selection) {
                     primary_selection = NULL_MOVE;
                 } else if move_eq(mov, secondary_selection) {
                     secondary_selection = NULL_MOVE;
                 }
+
+                let quiet = !is_eating(mov) && !is_promotion(mov);
+                let history = if quiet && d >= 3 && i > s {
+                    search_data.get_history_entry(pos.board.turn, mov)
+                } else {
+                    0
+                };
 
                 let child_follows_prev_pv = follows_prev_pv && move_eq(mov, prev_pv_mv);
                 let nodes_before_move = if count_root_nodes {
@@ -487,98 +505,36 @@ impl Searcher {
                 nnue.efficient_update(mov);
                 search_data.board_hash_history.push(pos.zhash);
 
-                let lmr: i16 = if d < 3 || i == s || follows_prev_pv { 
-                    0
+                // Keep at least one full ply after a reduction. Its move list includes quiets.
+                let lmr = if d >= 3 && i - s >= 1 + usize::from(is_pv_node)
+                    && (quiet || is_negative_see(mov)) && pos.board.nof_checkers == 0
+                    && (ply != 0 || pos.board.has_non_pawn_material())
+                {
+                    let base = 0.8 + (d as f32).ln() * ((i - s + 1) as f32).ln() / 2.25;
+                    let reduction = base as i16 + i16::from(!is_pv_node)
+                        - i16::from(in_check) - i16::from(!quiet)
+                        - (history / 4000) as i16;
+                    reduction.clamp(0, d - 2)
                 } else {
-                    (0.99 + f32::ln(d as f32) * f32::ln((i - s + 1) as f32) / 3.14) as i16 //from Obsidian
-                }; 
-                let mut new_eval: i16 = EVAL_INIT;
-                if i == s && is_pv_node { //full-window search
-                    new_eval = -inner(
-                        d - 1,
-                        ply + 1,
-                        target_d,
-                        -beta,
-                        -alpha,
-                        use_quiescence,
-                        child_follows_prev_pv,
-                        true,
-                        false,
-                        prev_pv,
-                        pos,
-                        nnue,
-                        search_data,
-                        move_gen,
-                        zobrist,
-                        control,
-                        tt
-                    );
-                } else { //LMR null-window search ---(raises alpha)--> null-window search ---(raises alpha, doesn't fail-high)--> full-window search
-                    if lmr > 0 {
-                        new_eval = -inner(
-                            d - 1 - lmr,
-                            ply + 1,
-                            target_d,
-                            -alpha - 1,
-                            -alpha,
-                            use_quiescence,
-                            child_follows_prev_pv,
-                            false,
-                            true,
-                            prev_pv,
-                            pos,
-                            nnue,
-                            search_data,
-                            move_gen,
-                            zobrist,
-                            control,
-                            tt
-                        );
-                    }
-                    
-                    if new_eval.abs() != EVAL_QUIT && (lmr == 0 || new_eval > alpha) { //null-window search
-                        new_eval = -inner(
-                            d - 1,
-                            ply + 1,
-                            target_d,
-                            -alpha - 1,
-                            -alpha,
-                            use_quiescence,
-                            child_follows_prev_pv,
-                            false,
-                            true,
-                            prev_pv,
-                            pos,
-                            nnue,
-                            search_data,
-                            move_gen,
-                            zobrist,
-                            control,
-                            tt
-                        );
-                        
-                        if new_eval.abs() != EVAL_QUIT && new_eval > alpha && new_eval < beta && is_pv_node { //re-search with full window
-                            new_eval = -inner(
-                                d - 1,
-                                ply + 1,
-                                target_d,
-                                -beta,
-                                -alpha,
-                                use_quiescence,
-                                child_follows_prev_pv,
-                                true,
-                                false,
-                                prev_pv,
-                                pos,
-                                nnue,
-                                search_data,
-                                move_gen,
-                                zobrist,
-                                control,
-                                tt
-                            );
-                        } //else if new_eval > alpha : let be treated like normal fail-high cutoff
-                    }
+                    0
+                };
+                let mut search_child = |depth, pv| {
+                    let child_alpha = if pv { -beta } else { -alpha - 1 };
+                    -inner(
+                        depth, ply + 1, target_d, child_alpha, -alpha, use_quiescence,
+                        child_follows_prev_pv, pv, !pv, prev_pv, pos, nnue, search_data, move_gen,
+                        zobrist, control, tt,
+                    )
+                };
+                let first_pv_move = i == s && is_pv_node;
+                let mut new_eval = search_child(d - 1 - lmr, first_pv_move);
+                if lmr > 0 && new_eval > alpha && new_eval.abs() != EVAL_QUIT {
+                    new_eval = search_child(d - 1, false);
+                }
+                if is_pv_node && !first_pv_move && new_eval > alpha && new_eval < beta
+                    && new_eval.abs() != EVAL_QUIT
+                {
+                    new_eval = search_child(d - 1, true);
                 }
 
                 search_data.board_hash_history.pop();
@@ -781,7 +737,6 @@ impl Searcher {
         }
 
         let is_three_fold = search_data.in_three_fold(pos);
-        // A reduced search can enter with a full move list.
         let (s, e) = pos.search_move_bounds();
         let key = Zobrist::zkey50_adjusted(pos.zhash, pos.board.half_move_clock);
         let tte = Self::probe_tt(tt, key, &pos.move_arr[s..e], ply);
@@ -810,11 +765,11 @@ impl Searcher {
         let mut eval = EVAL_INIT;
         if !in_check {
             eval = razor_eval.unwrap_or_else(|| nnue_score(nnue, pos.board.turn));
-            if s == e {
-                return eval;
-            }
-            if eval >= beta {
-                search_data.stand_pat_cutoffs += 1;
+            if s == e || eval >= beta {
+                search_data.stand_pat_cutoffs += u64::from(eval >= beta);
+                if tte.is_none() {
+                    Self::store_tt(tt, key, NULL_MOVE, 0, eval, ply, old_alpha, old_beta);
+                }
                 return eval;
             }
             alpha = max(alpha, eval);
@@ -836,6 +791,8 @@ impl Searcher {
             e
         };
         let mut only_bad_captures_left = None;
+        let mut check_info = None;
+        let stand_pat = eval;
         for i in s..e {
             let mov = Self::partial_selection_sort(
                 &mut pos.move_arr[i..e],
@@ -846,7 +803,17 @@ impl Searcher {
                 search_data,
                 &pos.board,
             );
+            let priority = move_eq(mov, primary_selection);
             primary_selection = NULL_MOVE;
+            if !in_check && !is_promotion(mov) && !priority {
+                let victim = PIECE_MATERIAL_VALUE[eaten_piece(mov).unwrap() as usize];
+                if is_negative_see(mov) || stand_pat + victim + 160 < alpha {
+                    let info = check_info.get_or_insert_with(|| move_gen.check_info(&pos.board));
+                    if !move_gen.gives_check(&pos.board, info, mov) {
+                        continue;
+                    }
+                }
+            }
 
             pos.make_move(mov, true, false, true, move_gen, zobrist);
             nnue.efficient_update(mov);
@@ -905,8 +872,11 @@ impl Searcher {
     fn probe_tt(tt: &TranspositionTable, key: u64, moves: &[u32], ply: usize) -> Option<TTEntry> {
         tt.probe(key)
             .filter(|entry| {
-                (entry.best_move != NULL_MOVE || entry.depth() == 0)
-                    && moves.iter().any(|&mov| move_eq(mov, entry.best_move))
+                if entry.best_move == NULL_MOVE {
+                    entry.depth() == 0
+                } else {
+                    moves.iter().any(|&mov| move_eq(mov, entry.best_move))
+                }
             })
             .map(|entry| TTEntry {
                 score: TranspositionTable::score_from_tt(entry.score, ply as i16),
