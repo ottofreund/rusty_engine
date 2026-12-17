@@ -3,7 +3,7 @@ use std::{cmp::{max, min}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
 use crate::{
     nnue::nnue::Nnue,
     repr::{
-        _move::{self, *}, board::Board, move_gen::MoveGen, position::Position,
+        _move::{self, *}, board::Board, move_gen::MoveGen, position::Position, types::MAX_PSEUDO_MOVES_IN_POS,
     }, search::{
         search_config::*,
         search_data::{SearchData, get_triang_pv_ply_idx_table},
@@ -293,7 +293,7 @@ impl Searcher {
                 return EVAL_QUIT;
             }
 
-            if d > 0 { //initialize triangular pv row for this ply
+            if d > 0 && ply < target_d {
                 let row_start = search_data.pv_ply_indices[ply];
                 search_data.pv[row_start] = NULL_MOVE;
             }
@@ -313,11 +313,25 @@ impl Searcher {
             if is_three_fold || pos.board.is_fifty_move_draw() || (pos.board.has_insufficient_material() && ply != 0) {
                 return 0;
             }
-            if d <= 0 {
+            // The move buffer is shared by every ply, including extensions.
+            if d <= 0 || e + MAX_PSEUDO_MOVES_IN_POS > pos.move_arr.len() {
                 return nnue_score(nnue, pos.board.turn);
             }
 
-            let depth = d.max(0) as u8;
+            if ply > 0 {
+                alpha = max(alpha, -MATE_EVAL + ply as i16);
+                beta = min(beta, MATE_EVAL - ply as i16 - 1);
+                if alpha >= beta {
+                    return alpha;
+                }
+            }
+
+            // Extend checks within a bounded search stack. Keep the reported PV at nominal depth.
+            let in_check = pos.board.nof_checkers != 0;
+            let extend = in_check && d >= 2 && ply > 0 && ply < target_d
+                && ply + (d as usize) < MAX_SEARCH_DEPTH;
+            let d = d + i16::from(extend);
+            let depth = d as u8;
             let key = Zobrist::zkey50_adjusted(pos.zhash, pos.board.half_move_clock);
             let tte = Searcher::probe_tt(tt, key, &pos.move_arr[s..e], ply);
             if let Some(tt_entry) = tte {
@@ -328,7 +342,7 @@ impl Searcher {
                 {
                     match tt_entry.bound_type() {
                         TTEntryType::Exact => {
-                            if d > 0 {
+                            if ply < target_d {
                                 let row_start = search_data.pv_ply_indices[ply];
                                 let row_end = search_data.pv_ply_indices[ply + 1];
                                 search_data.pv[row_start..row_end].fill(NULL_MOVE);
@@ -345,7 +359,6 @@ impl Searcher {
                 }
             }
 
-            let in_check = pos.board.nof_checkers != 0;
             let can_prune_with_quiescence = use_quiescence && ply > 0 && !in_check && alpha < MATE_BOUND;
             let null_move_allowed = !is_pv_node
                 && d > 1 + NULL_MOVE_REDUCTION
@@ -428,7 +441,7 @@ impl Searcher {
                 && static_eval <= alpha - (FUTILITY_BASE_MARGIN + FUTILITY_MARGIN_PER_DEPTH * (d - 1));
             let mut check_info = None;
             let (old_alpha, old_beta) = (alpha, beta);
-            let root_relative_d = target_d - ply.min(target_d); // LMR can change d
+            let root_relative_d = target_d.saturating_sub(ply);
             let mut eval = EVAL_INIT;
             let mut best_move: u32 = NULL_MOVE;
             let mut only_bad_captures_left: Option<bool> = None;
@@ -597,7 +610,7 @@ impl Searcher {
                     best_move = mov;
                     
                     // A root move that fails low cannot replace the fallback PV on interruption.
-                    if !is_null_window && (new_eval > old_alpha || ply != 0) {
+                    if ply < target_d && !is_null_window && (new_eval > old_alpha || ply != 0) {
                         let cur_ply_s_idx: usize = search_data.pv_ply_indices[ply];
                         let child_ply_s_idx: usize = cur_ply_s_idx + root_relative_d;
                         let child_ply_e_idx: usize = child_ply_s_idx + root_relative_d - 1;
@@ -804,6 +817,10 @@ impl Searcher {
         }
         if is_three_fold || pos.board.is_fifty_move_draw() {
             return 0;
+        }
+
+        if e + MAX_PSEUDO_MOVES_IN_POS > pos.move_arr.len() {
+            return nnue_score(nnue, pos.board.turn);
         }
 
         let (old_alpha, old_beta) = (alpha, beta);
