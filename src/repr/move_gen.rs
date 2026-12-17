@@ -304,6 +304,21 @@ impl MoveGen {
         return (generated, ep_take_available);
     }
 
+    /// Distinguish stalemate from a quiet position at the quiescence horizon.
+    pub(crate) fn has_legal_move(&self, board: &Board, scratch: &mut [u32]) -> bool {
+        let (own, attacked) = if board.turn == WHITE {
+            (board.white_occupation, board.black_attacks)
+        } else {
+            (board.black_occupation, board.white_attacks)
+        };
+        let king = board.get_king_sqr_idx(board.turn) as usize;
+        if self.attack_bbs[W_KING_U][king] & !(own | attacked | board.meta_attacks) != 0 {
+            return true;
+        }
+        let count = self.generate_pseudolegal(board, scratch, board.turn, true, false, false);
+        scratch[..count].iter().any(|&mov| self.pseudolegal_is_legal(mov, board))
+    }
+
     ///Edge cases: For en passant check pin edge case, for king check not moving to attacked squares
     pub fn pseudolegal_is_legal(&self, mov: u32, board: &Board) -> bool {
         let init: u32 = _move::get_init(mov);
@@ -313,17 +328,14 @@ impl MoveGen {
         let mover_king_piece_idx: u32;
         let king_sqr_idx: usize = board.get_king_sqr_idx(board.turn) as usize;
         let mover_pinned: u64;
-        let mover_pinned_restrictions: u64;
         if board.turn == WHITE {
             opponent_attacked = board.black_attacks;
             mover_king_piece_idx = 5;
             mover_pinned = board.white_pinned;
-            mover_pinned_restrictions = board.white_pinned_restrictions[init as usize];
         } else {
             opponent_attacked = board.white_attacks;
             mover_king_piece_idx = 11;
             mover_pinned = board.black_pinned;
-            mover_pinned_restrictions = board.black_pinned_restrictions[init as usize];
         }
 
         if board.nof_checkers > 0 {
@@ -410,11 +422,14 @@ impl MoveGen {
                 return true;
             }
         }
-        //now pins
         if bitboard::contains_square(mover_pinned, init) {
-            if !bitboard::contains_square(mover_pinned_restrictions, target) {
-                return false;
-            }
+            // A pseudolegal move cannot pass the king or the pinner. It must stay on their line.
+            let king_file = (king_sqr_idx & 7) as i32;
+            let king_rank = (king_sqr_idx >> 3) as i32;
+            let dx = (init & 7) as i32 - king_file;
+            let dy = (init >> 3) as i32 - king_rank;
+            return dx * ((target >> 3) as i32 - king_rank)
+                == dy * ((target & 7) as i32 - king_file);
         }
         return true;
     }
@@ -599,34 +614,18 @@ impl MoveGen {
         }
     }
 
-    ///Computes pins on **board** for **side** into its fields ({white/black}_pinned, {white_black}_pinned_restrictions) so that this only needs to be called once after making/unmaking move and after having all needed info in those fields.
-    /// 1. Binary and rook empty board attack bb from king's square with opponent's combined (ORed) queen and rook occupation bbs. Call this the potential pinners bb.
-    /// 2. If potential pinners empty stop and go to 1. but for diagonals.
-    /// 3. Get rook **blocking** attack bb from king's sqr with blockers being opponent's combined (ORed) queen and rook occupation bbs. Call this the RPP bitboard (relevant potential pinned)
-    /// 4. For each potential pinner:<br/>
-    ///     4.1. Get the potential pinner sqr_idx from lsb pop <br/>
-    ///     4.2. Binary AND RPP with rook **blocking** attack bb from **sqr_idx** with king as the only blocker.  <br/>
-    ///          Untoggle sqr_idx from this to get specific RPP. <br/>
-    ///     4.3  Binary AND specific RPP with (white_occupation | black_occupation) and get count of ones in result bb.<br/>
-    ///     4.4  If count_ones == 1 then we have pinner: <br/>
-    ///         4.4.1. Pop the idx of pinner with pop_lsb and set board.pinned bit at idx. <br/>
-    ///         4.4.2. Binary OR board.pinned_restrictions[idx] with specific RPP to add this restriction <br/>
-    ///         Else no pins for this potential pinner, continue <br/>
-    /// 5. Do same starting from 1. but for diagonals (bishop)
+    /// Compute absolute pins and slider checks for the side to move.
     pub fn compute_pinned(&self, board: &mut Board, side: u32) {
         //first reset bitboards containing previous pinned info
         board.white_pinned = 0;
         board.black_pinned = 0;
-        board.white_pinned_restrictions = [0; 64];
-        board.black_pinned_restrictions = [0; 64];
         board.meta_attacks = 0;
         //compute new pins
         self.pinned_for_specified(false, board, side);
         self.pinned_for_specified(true, board, side);
     }
-    ///Perform described algorithm for diagonals or cardinals according to **diag** flag.
+
     fn pinned_for_specified(&self, diag: bool, board: &mut Board, side: u32) {
-        //1.
         let opponent_sliding: u64; //opponent's queen, rook || bishop occupation
         let empty_sliding_from_king: u64; //empty sliding for rook/bishop from king's square
         let king_sqr_idx: usize = board.get_king_sqr_idx(side) as usize;
@@ -650,47 +649,31 @@ impl MoveGen {
         }
 
         let mut potential_pinners: u64 = opponent_sliding & empty_sliding_from_king;
-        //2.
         if potential_pinners == 0 {
             return;
         }; //no potential pinners
-           //3.
         let rpp: u64 = self.get_sliding_for(
             king_sqr_idx,
             self.get_relevant_blockers(king_sqr_idx, opponent_sliding, !diag),
             !diag,
         );
         let total_occupation: u64 = board.white_occupation | board.black_occupation;
-        //4.
         while potential_pinners != 0 {
-            //4.1
             let pp_sqr_idx: usize = bitboard::pop_lsb(&mut potential_pinners) as usize; //potential pinner sqr idx
-                                                                                        //4.2
             let specific_rpp: u64 = rpp
                 & self.get_sliding_for(
                     pp_sqr_idx,
                     self.get_relevant_blockers(pp_sqr_idx, 1 << king_sqr_idx, !diag),
                     !diag,
                 );
-            //4.3
             let occupied_rpp: u64 = specific_rpp & total_occupation;
-            //4.4
-            if occupied_rpp.count_ones() == 1 {
-                //we have pinner
-                let pinner_idx: u32 = occupied_rpp.trailing_zeros(); //4.4.1
-                                                                     //4.4.2
+            if occupied_rpp.is_power_of_two() {
                 if side == WHITE {
-                    bitboard::set_square(&mut board.white_pinned, pinner_idx);
-                    board.white_pinned_restrictions[pinner_idx as usize] |=
-                        bitboard::with_set_square(specific_rpp, pp_sqr_idx as u32);
-                //can also eat pinner;
+                    board.white_pinned |= occupied_rpp & board.white_occupation;
                 } else {
-                    bitboard::set_square(&mut board.black_pinned, pinner_idx);
-                    board.black_pinned_restrictions[pinner_idx as usize] |=
-                        bitboard::with_set_square(specific_rpp, pp_sqr_idx as u32);
-                    //can also eat pinner;
+                    board.black_pinned |= occupied_rpp & board.black_occupation;
                 }
-            } else if occupied_rpp.count_ones() == 0 {
+            } else if occupied_rpp == 0 {
                 //we have a sliding checker, set the check_block_sqrs
                 board.check_block_sqrs |=
                     bitboard::with_set_square(specific_rpp, pp_sqr_idx as u32); //can also eat checker so set pp_sqr_idx

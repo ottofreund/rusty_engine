@@ -23,7 +23,7 @@ const MATE_IN_ONE_FEN: &str = "7k/8/5KQ1/8/8/8/8/8 w - - 0 1";
 const QUIET_MATERIAL_DISADVANTAGE_FEN: &str = "6qk/8/8/8/8/8/8/K7 w - - 0 1";
 const FORCED_INSUFFICIENT_MATERIAL_CAPTURE_FEN: &str = "5b2/8/8/8/8/1k6/8/Kr6 w - - 0 1";
 // At the stop check, the interrupted iteration has a longer PV than the last completed one.
-const CANCEL_TEST_FEN: &str = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+const CANCEL_TEST_FEN: &str = "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1";
 const NNUE_STOP_CHECK_INTERVAL_NODES: u64 = 256;
 const CANCEL_TEST_DEPTH: usize = 9;
 
@@ -929,4 +929,19 @@ fn static_depth_zero_preserves_existing_pv() {
     searcher.start_search(&engine.move_gen, &engine.zobrist, None);
 
     assert_eq!(root_pv(&searcher), completed);
+}
+
+#[test]
+fn quiet_king_moves_find_mate_in_two_against_a_lone_king() {
+    let engine = TestEngine::new();
+    for fen in [
+        "7k/8/8/5K2/6Q1/8/8/8 w - - 0 1",
+        "7k/8/5K2/8/8/8/8/4R3 w - - 0 1",
+    ] {
+        let searcher = search_static_depth(&engine, fen, 4, true);
+        let pv = root_pv(&searcher);
+        assert_eq!(searcher.search_data[0].completed_score(), Some(MATE_EVAL - 3));
+        assert_eq!(pv.len(), 3);
+        assert_legal_pv(&engine, &engine.position(fen), &pv);
+    }
 }
