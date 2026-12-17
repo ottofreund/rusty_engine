@@ -156,11 +156,6 @@ impl Position {
             } else {
                 self.board.black_pinned
             },
-            mover_pinned_restrictions: if is_white_turn {
-                self.board.white_pinned_restrictions
-            } else {
-                self.board.black_pinned_restrictions
-            },
             meta_attacks: self.board.meta_attacks,
             opponent_attacked: if is_white_turn {
                 self.board.black_attacks
@@ -530,11 +525,9 @@ impl Position {
         self.board.check_block_sqrs = board_state_info.check_block_sqrs;
         if self.board.turn == BLACK {
             self.board.white_pinned = board_state_info.mover_pinned;
-            self.board.white_pinned_restrictions = board_state_info.mover_pinned_restrictions;
             self.board.black_attacks = board_state_info.opponent_attacked;
         } else {
             self.board.black_pinned = board_state_info.mover_pinned;
-            self.board.black_pinned_restrictions = board_state_info.mover_pinned_restrictions;
             self.board.white_attacks = board_state_info.opponent_attacked;
         }
         self.board.meta_attacks = board_state_info.meta_attacks;

@@ -43,9 +43,6 @@ pub struct Board {
     pub check_block_sqrs: u64,
     pub white_pinned: u64, //bitboard of white's pinned pieces
     pub black_pinned: u64,
-    //if white_pinned[sqr], then white_pinned_restrictions[sqr] contains squares that keep the pin (don't expose king)
-    pub white_pinned_restrictions: [u64; 64],
-    pub black_pinned_restrictions: [u64; 64],
     pub meta_attacks: u64, //when checked by scanner, this contains the squares behind the king
     pub major_minor_count: u32,
     pub half_move_clock: u32,
@@ -279,8 +276,6 @@ impl Board {
             turn,
             white_pinned: 0,
             black_pinned: 0,
-            white_pinned_restrictions: [0u64; 64],
-            black_pinned_restrictions: [0u64; 64],
             nof_checkers: 0,
             check_block_sqrs: 0,
             meta_attacks: 0,
