@@ -157,3 +157,42 @@ fn interrupted_aspiration_retry_keeps_fail_high_move() {
     );
     assert_eq!(searcher.search_data[0].completed_score(), Some(0));
 }
+
+#[test]
+fn quiescence_distinguishes_stalemate_from_a_quiet_pawn_push() {
+    let move_gen = MoveGen::init();
+    let zobrist = Zobrist::default();
+    let control = SearchControl::new(None, None, None);
+    for (fen, stalemate) in [
+        ("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1", true),
+        ("7k/p4K2/6Q1/8/8/8/8/8 b - - 0 1", false),
+    ] {
+        let mut pos = Position::from(fen, &move_gen, &zobrist).unwrap();
+        assert_eq!(pos.in_stalemate(), stalemate);
+        assert!(pos
+            .legal_search_moves()
+            .iter()
+            .all(|&mov| !_move::is_eating(mov)));
+        // At the horizon the generator omits the pawn push.
+        pos.move_arr_idx[1] = 0;
+        let mut nnue = Nnue::embedded(&pos.board);
+        let stand_pat = nnue.get_output(pos.board.turn) as i16;
+        assert!(stand_pat < 0);
+        let mut data = crate::search::search_data::SearchData::new(&pos);
+        let score = Searcher::quiescence(
+            1,
+            super::ALPHA_INIT,
+            super::BETA_INIT,
+            true,
+            None,
+            &mut pos,
+            &mut nnue,
+            &mut data,
+            &move_gen,
+            &zobrist,
+            &control,
+            &mut Default::default(),
+        );
+        assert_eq!(score, if stalemate { 0 } else { stand_pat });
+    }
+}

@@ -930,3 +930,18 @@ fn static_depth_zero_preserves_existing_pv() {
 
     assert_eq!(root_pv(&searcher), completed);
 }
+
+#[test]
+fn quiet_king_moves_find_mate_in_two_against_a_lone_king() {
+    let engine = TestEngine::new();
+    for fen in [
+        "7k/8/8/5K2/6Q1/8/8/8 w - - 0 1",
+        "7k/8/5K2/8/8/8/8/4R3 w - - 0 1",
+    ] {
+        let searcher = search_static_depth(&engine, fen, 4, true);
+        let pv = root_pv(&searcher);
+        assert_eq!(searcher.search_data[0].completed_score(), Some(MATE_EVAL - 3));
+        assert_eq!(pv.len(), 3);
+        assert_legal_pv(&engine, &engine.position(fen), &pv);
+    }
+}

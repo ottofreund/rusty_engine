@@ -304,6 +304,21 @@ impl MoveGen {
         return (generated, ep_take_available);
     }
 
+    /// Distinguish stalemate from a quiet position at the quiescence horizon.
+    pub(crate) fn has_legal_move(&self, board: &Board, scratch: &mut [u32]) -> bool {
+        let (own, attacked) = if board.turn == WHITE {
+            (board.white_occupation, board.black_attacks)
+        } else {
+            (board.black_occupation, board.white_attacks)
+        };
+        let king = board.get_king_sqr_idx(board.turn) as usize;
+        if self.attack_bbs[W_KING_U][king] & !(own | attacked | board.meta_attacks) != 0 {
+            return true;
+        }
+        let count = self.generate_pseudolegal(board, scratch, board.turn, true, false, false);
+        scratch[..count].iter().any(|&mov| self.pseudolegal_is_legal(mov, board))
+    }
+
     ///Edge cases: For en passant check pin edge case, for king check not moving to attacked squares
     pub fn pseudolegal_is_legal(&self, mov: u32, board: &Board) -> bool {
         let init: u32 = _move::get_init(mov);

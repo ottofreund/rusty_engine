@@ -737,9 +737,11 @@ impl Searcher {
                 )
                 .min(hard_limit);
                 let now = Instant::now();
-                should_start_next_depth(
-                    now - search_start, now - depth_start, soft_target, hard_limit,
-                )
+                pos.legal_search_moves().len() > 1
+                    && eval != MATE_EVAL - 1
+                    && should_start_next_depth(
+                        now - search_start, now - depth_start, soft_target, hard_limit,
+                    )
             } else if let SearchMode::SoftNodes(budget) = self.search_config.search_mode {
                 search_data.cumul_positions_searched - nodes_at_search_start < budget
             } else {
@@ -809,6 +811,9 @@ impl Searcher {
         let (old_alpha, old_beta) = (alpha, beta);
         let mut eval = EVAL_INIT;
         if !in_check {
+            if s == e && !move_gen.has_legal_move(&pos.board, &mut pos.move_generation_temp_arr) {
+                return 0;
+            }
             eval = razor_eval.unwrap_or_else(|| nnue_score(nnue, pos.board.turn));
             if s == e {
                 return eval;
