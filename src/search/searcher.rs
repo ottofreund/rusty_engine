@@ -3,11 +3,11 @@ use std::{cmp::{max, min}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
 use crate::{
     nnue::nnue::Nnue,
     repr::{
-        _move::{self, *}, board::Board, move_gen::MoveGen, position::Position,
+        _move::{self, *}, move_gen::MoveGen, position::Position,
     }, search::{
+        move_picker::MovePicker,
         search_config::*,
         search_data::{SearchData, get_triang_pv_ply_idx_table},
-        see::PIECE_MATERIAL_VALUE,
         tt::{TTEntry, TTEntryType, TranspositionTable},
         MATE_BOUND, MATE_EVAL,
     }, utils::zobrist::Zobrist,
@@ -26,11 +26,6 @@ const NULL_MOVE_REDUCTION: i16 = 3;
 const REVERSE_FUTILITY_MARGIN_PER_DEPTH: i16 = 95;
 const FUTILITY_BASE_MARGIN: i16 = 60;
 const FUTILITY_MARGIN_PER_DEPTH: i16 = 40;
-
-const PROMOTION_SCORE: i32 = 1_000;
-const EATING_MULTIPLIER: i32 = 7;
-const NON_CAPTURE_BONUS: i32 = 10_000;
-const GOOD_CAPTURE_BONUS: i32 = 100_000;
 
 struct SearchControl<'a> {
     soft_target: Option<Duration>,
@@ -431,26 +426,22 @@ impl Searcher {
             let root_relative_d = target_d - ply.min(target_d); // LMR can change d
             let mut eval = EVAL_INIT;
             let mut best_move: u32 = NULL_MOVE;
-            let mut only_bad_captures_left: Option<bool> = None;
 
             let prev_pv_mv: u32 = if follows_prev_pv && ply < prev_pv.len() { prev_pv[ply] } else { NULL_MOVE };
-            let (mut primary_selection, mut secondary_selection) = match tte {
+            let (primary_selection, secondary_selection) = match tte {
                 Some(entry) if prev_pv_mv == NULL_MOVE || entry.depth() >= depth => {
                     (entry.best_move, prev_pv_mv)
                 }
                 Some(entry) => (prev_pv_mv, entry.best_move),
                 None => (prev_pv_mv, NULL_MOVE),
             };
-            if move_eq(primary_selection, secondary_selection) {
-                secondary_selection = NULL_MOVE;
-            }
+            let mut picker = MovePicker::new(primary_selection, secondary_selection);
 
             let mut i = s;
             let mut end = e;
             let count_root_nodes = ply == 0 && control.soft_target.is_some();
             while i < end {
-                let mov: u32 =
-                    Searcher::partial_selection_sort(&mut pos.move_arr[i..end], primary_selection, secondary_selection, &mut only_bad_captures_left, move_gen, search_data, &pos.board);
+                let mov = picker.pick(pos, search_data, move_gen, ply, i, end);
 
                 // EVAL_INIT also keeps the first move in the search.
                 if futility_pruning
@@ -466,14 +457,9 @@ impl Searcher {
                         // Keep the searched prefix intact for history updates.
                         end -= 1;
                         pos.move_arr.swap(i, end);
+                        search_data.move_scores.swap(i, end);
                         continue;
                     }
-                }
-
-                if move_eq(mov, primary_selection) {
-                    primary_selection = NULL_MOVE;
-                } else if move_eq(mov, secondary_selection) {
-                    secondary_selection = NULL_MOVE;
                 }
 
                 let child_follows_prev_pv = follows_prev_pv && move_eq(mov, prev_pv_mv);
@@ -610,13 +596,7 @@ impl Searcher {
 
                 if alpha >= beta {
                     search_data.ab_cutoffs += 1;
-                    Searcher::update_quiet_history_after_cutoff(
-                        search_data,
-                        pos.board.turn,
-                        mov,
-                        &pos.move_arr[s..i],
-                        d as usize,
-                    );
+                    search_data.record_cutoff(pos, ply, d, mov, &pos.move_arr[s..i]);
                     break;
                 }
                 i += 1;
@@ -835,18 +815,9 @@ impl Searcher {
         } else {
             e
         };
-        let mut only_bad_captures_left = None;
+        let mut picker = MovePicker::new(primary_selection, NULL_MOVE);
         for i in s..e {
-            let mov = Self::partial_selection_sort(
-                &mut pos.move_arr[i..e],
-                primary_selection,
-                NULL_MOVE,
-                &mut only_bad_captures_left,
-                move_gen,
-                search_data,
-                &pos.board,
-            );
-            primary_selection = NULL_MOVE;
+            let mov = picker.pick(pos, search_data, move_gen, ply, i, e);
 
             pos.make_move(mov, true, false, true, move_gen, zobrist);
             nnue.efficient_update(mov);
@@ -986,132 +957,6 @@ impl Searcher {
         }
         return i;
     }
-
-    #[inline]
-    fn update_quiet_history_after_cutoff(
-        search_data: &mut SearchData,
-        side: u32,
-        cutoff_move: u32,
-        previously_searched_moves: &[u32],
-        remaining_depth: usize,
-    ) {
-        if _move::is_eating(cutoff_move) || _move::is_promotion(cutoff_move) {
-            return;
-        }
-
-        let bonus = remaining_depth as i32;
-        search_data.update_history_entry(
-            side,
-            _move::get_init(cutoff_move),
-            _move::get_target(cutoff_move),
-            bonus,
-        );
-
-        for &previous_move in previously_searched_moves {
-            if !_move::is_eating(previous_move) && !_move::is_promotion(previous_move) {
-                search_data.update_history_entry(
-                    side,
-                    _move::get_init(previous_move),
-                    _move::get_target(previous_move),
-                    -bonus,
-                );
-            }
-        }
-    }
-
-    ///k == 1, so "selection pick", in place <br>
-    ///primary selection and secondary selection are for possible prev pv move and tt move, order depending on tt move depth
-    fn partial_selection_sort(
-        move_arr_s: &mut [u32],
-        primary_selection: u32,
-        secondary_selection: u32,
-        only_bad_captures_left: &mut Option<bool>,
-        move_gen: &MoveGen,
-        search_data: &mut SearchData,
-        board: &Board
-    ) -> u32 {
-        let mut best_i: usize = usize::MAX;
-        if primary_selection != NULL_MOVE {
-            best_i = move_arr_s
-                .iter()
-                .position(|&mov| move_eq(mov, primary_selection))
-                .expect("primary selection was some but not generated");
-        } else if secondary_selection != NULL_MOVE {
-            best_i = move_arr_s
-                .iter()
-                .position(|&mov| move_eq(mov, secondary_selection))
-                .expect("secondary selection was some but not generated");
-        } else { //no priority move available
-            //non-dominating is non-captures if !*only_bad_captures_left, else if *only_bad_captures_left then only bad captures.
-            //If only_bad_captures_left == None, then non-dominating are both non-captures and bad captures
-            let mut best_v: i32 = i32::MIN;
-            let mut found_dominating: bool = false;
-            let mut non_capture_count: usize = 0;
-
-            for i in 0..move_arr_s.len() {
-                let mov: u32 = move_arr_s[i];
-                let mut cur_v: i32 = 0;
-                if _move::is_eating(mov) {
-                    if _move::is_negative_see(mov) {
-                        if let Some(only_bad_left) = only_bad_captures_left {
-                            if *only_bad_left {
-                                cur_v = EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                            } //else quiets left so ignore bad capture
-                        } else { //quiets may remain but we don't know yet
-                            cur_v = EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                        }
-                    } else if _move::is_positive_see(mov) {
-                        cur_v = GOOD_CAPTURE_BONUS + EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                        found_dominating = true;
-                    } else { //unevaluated capture
-                        let is_good_capture: bool =
-                            search_data.see_helper.see_positive(mov, board, move_gen);
-
-                        if is_good_capture {
-                            move_arr_s[i] = _move::with_positive_see(mov);
-                            cur_v = GOOD_CAPTURE_BONUS + EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                            found_dominating = true;
-                        } else {
-                            move_arr_s[i] = _move::with_negative_see(mov);
-                            if let Some(only_bad_left) = only_bad_captures_left {
-                                if *only_bad_left {
-                                    cur_v = EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                                } //else quiets left so ignore bad capture
-                            } else { //quiets may remain but we don't know yet
-                                cur_v = EATING_MULTIPLIER * PIECE_MATERIAL_VALUE[_move::eaten_piece(mov).unwrap() as usize] as i32;
-                            }
-                        }
-                    }
-                    if _move::is_promotion(mov) {
-                        cur_v += PROMOTION_SCORE + _move::get_promotion_piece(mov) as i32;
-                    }
-                } else if !found_dominating { //non-capture still candidate
-                    if _move::is_promotion(mov) {
-                        cur_v += PROMOTION_SCORE + _move::get_promotion_piece(mov) as i32;
-                    } else {
-                        cur_v += search_data.get_history_entry(board.turn, mov)
-                    }
-                    cur_v += NON_CAPTURE_BONUS; //give edge over bad captures
-                    non_capture_count += 1;
-                } else {
-                    non_capture_count += 1;
-                }
-
-                if cur_v > best_v {
-                    best_v = cur_v;
-                    best_i = i;
-                }
-            }
-
-            if non_capture_count == 0 {
-                *only_bad_captures_left = Some(true);
-            }
-        }
-
-        move_arr_s.swap(0, best_i);
-        return move_arr_s[0];
-    }
-
 }
 
 #[cfg(test)]
