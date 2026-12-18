@@ -30,14 +30,24 @@ principal-variation search, and a UCI command-line interface.
 
 ### Selectivity
 
-- Capture-and-promotion quiescence search with stand-pat pruning and full move
-  generation when the side to move is in check
-- Logarithmic late-move reductions (LMR), with a full-depth re-search when a
-  reduced move improves alpha
-- Null-move pruning at eligible non-PV nodes, using a fixed three-ply reduction
-  to test whether passing the turn still reaches beta
+- Capture-and-promotion quiescence search with stand-pat pruning, reuse of
+  stand-pat scores through the transposition table, and full move generation
+  when the side to move is in check
+- Static exchange evaluation (SEE) and delta pruning of quiescence captures
+  outside check, preserving checking moves, promotions, and the
+  transposition-table move
+- Internal iterative reduction (IIR) at deeper non-PV nodes outside check
+  without a transposition-table entry
+- Logarithmic late-move reductions (LMR) adjusted by node type, checks, capture
+  quality, and quiet move history, with a full-depth re-search when a reduced
+  move improves alpha
+- Null-move pruning at eligible non-PV nodes, with a reduction that grows with
+  remaining depth and the static evaluation's margin over beta
 - Depth-scaled futility pruning for later quiet moves when static evaluation is
   below alpha by at least a margin that grows with remaining depth
+- Late move pruning (LMP) of remaining quiet moves based on depth, the number
+  of moves searched, and whether static evaluation is improving. Both futility
+  and late move pruning preserve checking moves, castling, and priority moves
 - Razoring when static evaluation falls well below alpha and quiescence search
   confirms the fail-low
 - Reverse futility pruning at eligible shallow non-PV nodes when static
