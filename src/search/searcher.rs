@@ -344,7 +344,7 @@ impl Searcher {
 
             let in_check = pos.board.nof_checkers != 0;
             let reduce = d >= 5 && tte.is_none() && !is_pv_node && !in_check;
-            let d = d - i16::from(reduce);
+            let d = d - i16::from(reduce); //internal iterative reduction, guess that not an important node since non-pv and no tt
             let depth = d as u8;
             let can_prune_with_quiescence = use_quiescence && ply > 0 && !in_check && alpha < MATE_BOUND;
             let null_move_allowed = !is_pv_node
@@ -431,9 +431,9 @@ impl Searcher {
                 }
             }
 
-            let futility_pruning = can_prune_quiets && d <= 4 && static_eval <= alpha - 90 * d;
+            let futility_prune = can_prune_quiets && d <= 4 && static_eval <= alpha - 90 * d;
             let late_move_limit = (3 + d * d) as usize / if improving || d == 1 { 1 } else { 2 };
-            let mut skipped_quiets = false;
+            let mut quiet_pruning_done = false;
             let (old_alpha, old_beta) = (alpha, beta);
             let root_relative_d = target_d - ply.min(target_d); // LMR can change d
             let mut eval = EVAL_INIT;
@@ -456,24 +456,18 @@ impl Searcher {
             let mut end = e;
             let count_root_nodes = ply == 0 && control.soft_target.is_some();
             while i < end {
-                if !skipped_quiets && eval > -MATE_BOUND
-                    && (futility_pruning || (can_prune_quiets && i - s >= late_move_limit))
-                {
-                    skipped_quiets = true;
-                    let info = move_gen.check_info(&pos.board);
-                    let mut j = i;
-                    while j < end {
-                        let mov = pos.move_arr[j];
-                        if !is_eating(mov) && !is_promotion(mov) && !is_castle(mov)
-                            && !move_eq(mov, primary_selection) && !move_eq(mov, secondary_selection)
-                            && !move_gen.gives_check(&pos.board, &info, mov)
-                        {
-                            end -= 1;
-                            pos.move_arr.swap(j, end);
-                        } else {
-                            j += 1;
-                        }
-                    }
+                let late_move_prune = can_prune_quiets && i - s >= late_move_limit;
+                // Require a searched move above the losing mate range before pruning quiets.
+                if !quiet_pruning_done && eval > -MATE_BOUND && (futility_prune || late_move_prune) {
+                    quiet_pruning_done = true;
+                    // Keep the searched prefix intact for history updates.
+                    end = i + Searcher::prune_quiet_moves(
+                        &mut pos.move_arr[i..end],
+                        primary_selection,
+                        secondary_selection,
+                        move_gen,
+                        &pos.board,
+                    );
                     if i == end {
                         break;
                     }
@@ -527,6 +521,10 @@ impl Searcher {
                     )
                 };
                 let first_pv_move = i == s && is_pv_node;
+                // If first move of PV node ->                               full window search
+                // Else ->                                                   null window search with LMR 
+                //      ---(raises alpha)--->                                null-window search without LMR 
+                //      ---(raises alpha, doesn't fail high here, in pv)---> full-window search  
                 let mut new_eval = search_child(d - 1 - lmr, first_pv_move);
                 if lmr > 0 && new_eval > alpha && new_eval.abs() != EVAL_QUIT {
                     new_eval = search_child(d - 1, false);
@@ -807,7 +805,7 @@ impl Searcher {
             primary_selection = NULL_MOVE;
             if !in_check && !is_promotion(mov) && !priority {
                 let victim = PIECE_MATERIAL_VALUE[eaten_piece(mov).unwrap() as usize];
-                if is_negative_see(mov) || stand_pat + victim + 160 < alpha {
+                if is_negative_see(mov) || stand_pat + victim + 160 < alpha { //SEE prune or delta prune?
                     let info = check_info.get_or_insert_with(|| move_gen.check_info(&pos.board));
                     if !move_gen.gives_check(&pos.board, info, mov) {
                         continue;
@@ -853,6 +851,33 @@ impl Searcher {
         }
         Self::store_tt(tt, key, best_move, 0, eval, ply, old_alpha, old_beta);
         eval
+    }
+
+    /// Move pruned quiets to the end and return the number of moves to search.
+    #[inline]
+    fn prune_quiet_moves(
+        moves: &mut [u32],
+        primary_selection: u32,
+        secondary_selection: u32,
+        move_gen: &MoveGen,
+        board: &Board,
+    ) -> usize {
+        let info = move_gen.check_info(board);
+        let mut i = 0;
+        let mut end = moves.len();
+        while i < end {
+            let mov = moves[i];
+            if !is_eating(mov) && !is_promotion(mov) && !is_castle(mov)
+                && !move_eq(mov, primary_selection) && !move_eq(mov, secondary_selection)
+                && !move_gen.gives_check(board, &info, mov)
+            {
+                end -= 1;
+                moves.swap(i, end);
+            } else {
+                i += 1;
+            }
+        }
+        end
     }
 
     #[inline]
