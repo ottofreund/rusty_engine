@@ -1,7 +1,7 @@
 mod common;
 
 use rusty_engine::{repr::_move, search::{
-    eval::{MATE_BOUND, MATE_EVAL}, search_config::SearchMode, searcher::Searcher, tt::TranspositionTable,
+    search_config::SearchMode, searcher::Searcher, tt::TranspositionTable, MATE_BOUND, MATE_EVAL,
 }, utils::zobrist::Zobrist};
 
 use crate::common::TestEngine;

@@ -38,9 +38,10 @@ impl SearchConfig {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMode {
     StaticDepth(usize),
+    SoftNodes(u64),
     StaticTime(u64), //ms
     Clock {
         soft_ms: u64,

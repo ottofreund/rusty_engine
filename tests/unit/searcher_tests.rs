@@ -3,8 +3,12 @@ use super::{
     ASPIRATION_MIN_DEPTH, STOP_CHECK_INTERVAL,
 };
 use crate::{
-    repr::{move_gen::MoveGen, position::Position},
-    search::{search_config::SearchMode, tt::TTEntryType},
+    nnue::nnue::Nnue,
+    repr::{_move, move_gen::MoveGen, position::Position},
+    search::{
+        search_config::SearchMode,
+        tt::{TTEntry, TTEntryType},
+    },
     utils::zobrist::Zobrist,
 };
 use std::{
@@ -37,6 +41,37 @@ fn timed_search_polls_hard_limit_every_256_nodes() {
     assert!(control.time_expired());
     assert!(!control.should_stop(255));
     assert!(control.should_stop(256));
+}
+
+#[test]
+fn depth_one_scores_match_nnue_rebuilt_from_child_boards() {
+    let move_gen = MoveGen::init();
+    let zobrist = Zobrist::default();
+    let start = Position::default(&move_gen, &zobrist);
+    let endgame = Position::from("4k3/pp6/8/8/8/8/6PP/4K3 b - - 0 1", &move_gen, &zobrist).unwrap();
+    let mut searcher = Searcher::from(&start, false);
+    searcher.search_config.log_uci_diagnostics = false;
+    searcher.search_config.search_mode = SearchMode::StaticDepth(1);
+    for pos in [&start, &endgame] {
+        let expected = pos
+            .legal_moves()
+            .iter()
+            .map(|&mov| {
+                let mut child = pos.clone();
+                child.make_move(mov, false, false, true, &move_gen, &zobrist);
+                assert!(child.legal_search_moves().is_empty());
+                -Nnue::embedded(&child.board).get_output(child.board.turn) as i16
+            })
+            .max()
+            .unwrap();
+
+        for quiescence in [false, true] {
+            searcher.import_position(pos, None);
+            searcher.search_config.quiescence = quiescence;
+            searcher.start_search(&move_gen, &zobrist, None);
+            assert_eq!(searcher.search_data[0].completed_score(), Some(expected));
+        }
+    }
 }
 
 #[test]
@@ -76,4 +111,49 @@ fn aspiration_retries_scores_on_either_bound_after_interruption() {
         assert_eq!(data.completed_score, Some(0));
         assert!(searcher.tt.probe(pos.zhash).unwrap().bound_type() == TTEntryType::Exact);
     }
+}
+
+#[test]
+fn interrupted_aspiration_retry_keeps_fail_high_move() {
+    let move_gen = MoveGen::init();
+    let zobrist = Zobrist::default();
+    let pos = Position::from("7k/8/5KQ1/8/8/8/8/8 w - - 0 1", &move_gen, &zobrist).unwrap();
+    let find_move = |name| {
+        pos.legal_moves()
+            .iter()
+            .copied()
+            .find(|&mov| _move::to_string(mov, true) == name)
+            .unwrap()
+    };
+    let mate = find_move("g6g7");
+    let mut searcher = Searcher::from(&pos, false);
+    searcher.search_config.search_mode = SearchMode::StaticDepth(ASPIRATION_MIN_DEPTH);
+    let data = &mut searcher.search_data[0];
+    data.completed_depth = ASPIRATION_MIN_DEPTH - 1;
+    data.completed_score = Some(0);
+    data.pv[0] = find_move("f6e5");
+    // Search the mating move first and hit the stop check at the start of the retry.
+    data.positions_searched = STOP_CHECK_INTERVAL - 2;
+    searcher.tt.store(TTEntry::new_packed(
+        pos.zhash,
+        mate,
+        ASPIRATION_MIN_DEPTH as u8,
+        TTEntryType::LowerBound,
+        0,
+        searcher.tt.generation,
+    ));
+
+    searcher.start_search(&move_gen, &zobrist, Some(Arc::new(AtomicBool::new(true))));
+
+    let entry = searcher.tt.probe(pos.zhash).unwrap();
+    assert_eq!(entry.depth(), ASPIRATION_MIN_DEPTH as u8);
+    assert!(entry.bound_type() == TTEntryType::LowerBound);
+    assert_eq!(entry.score, super::MATE_EVAL - 1);
+    assert_eq!(searcher.collect_best_move(), Some(mate));
+    assert_eq!(searcher.collect_ponder_move(), None);
+    assert_eq!(
+        searcher.search_data[0].completed_depth,
+        ASPIRATION_MIN_DEPTH - 1
+    );
+    assert_eq!(searcher.search_data[0].completed_score(), Some(0));
 }

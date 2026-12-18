@@ -32,14 +32,24 @@ principal-variation search, a UCI command-line interface, and an
 
 ### Selectivity
 
-- Capture-and-promotion quiescence search with stand-pat pruning and full move
-  generation when the side to move is in check
-- Logarithmic late-move reductions (LMR), with a full-depth re-search when a
-  reduced move improves alpha
-- Null-move pruning at eligible non-PV nodes, using a fixed three-ply reduction
-  to test whether passing the turn still reaches beta
+- Capture-and-promotion quiescence search with stand-pat pruning, reuse of
+  stand-pat scores through the transposition table, and full move generation
+  when the side to move is in check
+- Static exchange evaluation (SEE) and delta pruning of quiescence captures
+  outside check, preserving checking moves, promotions, and the
+  transposition-table move
+- Internal iterative reduction (IIR) at deeper non-PV nodes outside check
+  without a transposition-table entry
+- Logarithmic late-move reductions (LMR) adjusted by node type, checks, capture
+  quality, and quiet move history, with a full-depth re-search when a reduced
+  move improves alpha
+- Null-move pruning at eligible non-PV nodes, with a reduction that grows with
+  remaining depth and the static evaluation's margin over beta
 - Depth-scaled futility pruning for later quiet moves when static evaluation is
   below alpha by at least a margin that grows with remaining depth
+- Late move pruning (LMP) of remaining quiet moves based on depth, the number
+  of moves searched, and whether static evaluation is improving. Both futility
+  and late move pruning preserve checking moves, castling, and priority moves
 - Razoring when static evaluation falls well below alpha and quiescence search
   confirms the fail-low
 - Reverse futility pruning at eligible shallow non-PV nodes when static
@@ -54,9 +64,10 @@ principal-variation search, a UCI command-line interface, and an
 
 ### Evaluation
 
-- Material and piece-square evaluation, with game-phase interpolation between
-  opening and endgame pawn and king tables
-- Bonuses for passed pawns and the bishop pair
+- Incremental NNUE evaluation using the embedded `src/nnue/network.nnue` weights
+  for search and benchmarking
+- Two perspectives with 768 piece-square features, a shared 256-unit hidden
+  layer, 16-bit accumulators, and a 32-bit output sum
 
 ### Interfaces
 
@@ -111,19 +122,28 @@ The non-standard `d` command prints the current board. The UCI `Hash` spin optio
 configures the transposition table in MB, with a default of 16 and an accepted
 range of 1–32768.
 
+## NNUE development
+
+The [NNUE training guide](src/nnue/README.md) describes the current network,
+TensorFlow trainer, and quantized weight export. Replace the embedded
+`src/nnue/network.nnue` file and rebuild the engine to use newly trained weights.
+
 ## Architecture
 
 - **`repr`** is the chess core: bitboards, compact moves, `Board` state,
   reversible `Position` state, magic sliding attacks, and legal move generation.
 - **`search`** owns the PVS/LMR searcher, per-search state and configuration,
-  evaluation, static exchange evaluation, move ordering, and the transposition
-  table.
+  static exchange evaluation, move ordering, and the transposition table.
+- **`nnue`** contains the embedded network, incremental accumulators, and output
+  evaluation, as well as the Python trainer and weight exporter.
 - **`game`** provides `Game` for tracked player-versus-engine games and `CpuGame`
   for importing or incrementally synchronizing UCI positions.
 - **`uci`** parses commands, manages UCI options, and runs cancellable searches
   on a worker thread.
 - **`ui`** contains the `iced` desktop front end.
 - **`utils`** provides FEN conversion and Zobrist hashing.
+- **`main.rs`** starts the UCI front end and runs the OpenBench workload when
+  invoked with `bench`.
 
 ## Testing
 
@@ -132,10 +152,13 @@ cargo test -- --test-threads=1
 ```
 
 The suite covers move encoding, FEN handling, UCI parsing, move generation and
-perft, evaluation, static exchange evaluation, search and cancellation,
-transposition-table behavior, incremental Zobrist hashing, threefold repetition,
-and special-move make/unmake round trips. Perft and timing tests can take
-noticeably longer than the other tests.
+perft, incremental NNUE evaluation, static exchange evaluation, search and
+cancellation, transposition-table behavior, incremental Zobrist hashing,
+threefold repetition, special-move make/unmake round trips, and GUI game state.
+Perft and timing tests can take noticeably longer than the other tests.
+
+The optional Python trainer and exporter parity tests require TensorFlow, as
+described in the [NNUE training guide](src/nnue/README.md).
 
 Ignored fixed-depth, consecutive-search, and timed-search benchmarks can be run
 with:
@@ -151,6 +174,6 @@ are printed afterward.
 
 ## Remaining Work
 
-Planned work includes multithreaded search, search extensions, incremental
-evaluation and richer positional terms, large-page allocation for the
-transposition table, and full UCI pondering with `go ponder` and `ponderhit`.
+Planned work includes multithreaded search, search extensions, richer positional
+terms, large-page allocation for the transposition table, and full UCI pondering
+with `go ponder` and `ponderhit`.

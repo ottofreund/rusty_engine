@@ -324,9 +324,6 @@ impl Position {
         if is_promotion {
             self.board.major_minor_count += 1;
         }
-        self.board
-            .update_late_game_phase(eaten_piece, promotion_piece);
-
         self.advance_turn(move_gen);
         self.generate_next_moves(in_search, in_perft_debug, in_quiescence, move_gen);
         self.played_moves_stack.push(mov);
@@ -516,9 +513,6 @@ impl Position {
         if is_promotion {
             self.board.major_minor_count -= 1;
         }
-        self.board
-            .update_late_game_phase(promotion_piece, eaten_piece);
-
         self.restore_board_state();
     }
 

@@ -2,9 +2,9 @@ use crate::{
     game::game::GameSearcher,
     repr::{move_gen::MoveGen, position::Position, types::WHITE},
     search::{
-        eval::{MATE_BOUND, MATE_EVAL},
         search_config::SearchMode,
         searcher::Searcher,
+        MATE_BOUND, MATE_EVAL,
     },
     utils::zobrist::Zobrist,
 };

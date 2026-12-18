@@ -191,6 +191,30 @@ pub fn is_castle(mov: u32) -> bool {
     return is_short_castle(mov) || is_long_castle(mov);
 }
 
+/// Returns the rook's starting square for a castling move.
+#[inline]
+pub fn get_rook_from(mov: u32) -> usize {
+    match mov {
+        WHITE_SHORT => 7,
+        WHITE_LONG => 0,
+        BLACK_SHORT => 63,
+        BLACK_LONG => 56,
+        _ => panic!("expected a castling move, got {mov}"),
+    }
+}
+
+/// Returns the rook's destination square for a castling move.
+#[inline]
+pub fn get_rook_to(mov: u32) -> usize {
+    match mov {
+        WHITE_SHORT => 5,
+        WHITE_LONG => 3,
+        BLACK_SHORT => 61,
+        BLACK_LONG => 59,
+        _ => panic!("expected a castling move, got {mov}"),
+    }
+}
+
 #[inline]
 pub fn is_eating(mov: u32) -> bool {
     return (mov & 4096) > 0;

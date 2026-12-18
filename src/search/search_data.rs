@@ -9,6 +9,7 @@ const HISTORY_AGING_NUMERATOR: i32 = 3;
 const HISTORY_AGING_DENOMINATOR: i32 = 4;
 
 pub struct SearchData {
+    pub(super) static_evals: [Option<i16>; MAX_SEARCH_DEPTH],
     // Triangular scratch/result table. The root PV starts at index 0 and never
     // contains quiescence moves. It can be partial after interruption; its length
     // does not establish completed search depth.
@@ -59,6 +60,7 @@ impl SearchData {
             mate_in: None,
             board_hash_history: board_hash_history,
             repetition_start: 0,
+            static_evals: [None; MAX_SEARCH_DEPTH],
             history_table: [0; 2 * 64 * 64],
             see_helper: SeeWorker::default(),
             positions_searched: 0,

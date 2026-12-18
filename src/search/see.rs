@@ -1,4 +1,16 @@
-use crate::{repr::{_move, bitboard, board::{Board, FILES, RANKS}, move_gen::MoveGen, types::{B_BISHOP_U, B_KING_U, B_KNIGHT_U, B_PAWN_U, B_QUEEN_U, B_ROOK_U, BLACK, NOF_PIECE_TYPES_U, W_BISHOP_U, W_KING_U, W_KNIGHT_U, W_PAWN_U, W_QUEEN_U, W_ROOK_U, WHITE}}, search::eval::PIECE_MATERIAL_VALUE};
+use crate::repr::{
+    _move, bitboard,
+    board::{Board, FILES, RANKS},
+    move_gen::MoveGen,
+    types::{
+        BLACK, B_BISHOP_U, B_KING_U, B_KNIGHT_U, B_PAWN_U, B_QUEEN_U, B_ROOK_U, NOF_PIECE_TYPES_U,
+        WHITE, W_BISHOP_U, W_KING_U, W_KNIGHT_U, W_PAWN_U, W_QUEEN_U, W_ROOK_U,
+    },
+};
+
+pub(super) const PIECE_MATERIAL_VALUE: [i16; 12] = [
+    100, 320, 330, 500, 900, 20000, 100, 320, 330, 500, 900, 20000,
+];
 
 const NO_ENTRIES_IDX: usize = usize::MAX;
 
