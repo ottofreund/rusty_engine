@@ -2,6 +2,10 @@ pub use super::evaluation_history::Evaluation;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
+    CameraChanged(super::board3d::Camera),
+    Toggle3d(bool),
+    SoftwareRenderer,
+    ToggleHistory(bool),
     SquareClicked(u32),
     Unmake,
     NewFenPosPressed, //takes fen_str and side (0 white 1 black)

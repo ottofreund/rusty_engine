@@ -5,7 +5,10 @@ edition = "2021"
 default-run = "rusty_engine_gui"
 
 [dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+glam = "0.25"
 iced = { version = "0.14.0", features = ["image", "canvas", "tokio"] }
+iced_wgpu = { version = "0.14", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 iced_aw = { version = "0.13.0", features = ["full"] }
 iced_dialog = "0.14.0"

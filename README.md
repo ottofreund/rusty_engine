@@ -5,7 +5,7 @@ bitboard-based chess core, perft-tested legal move generation, iterative-deepeni
 principal-variation search, a UCI command-line interface, and an
 [`iced`](https://iced.rs/) desktop GUI.
 
-![Rusty Engine board](.github/board_demo_img.png)
+![Rusty Engine 3D board](.github/board_3d.png)
 
 ## Features
 
@@ -74,26 +74,32 @@ principal-variation search, a UCI command-line interface, and an
 - A UCI front end for position import, `ucinewgame`, clock-based, fixed-time, or
   fixed-depth search, Hash configuration, `stop`, board display with `d`, and
   `bestmove` output with a principal-variation-derived `ponder` move
-- An `iced` desktop GUI on the `with-gui` branch for player-versus-engine games
-  and FEN loading, with image and evaluation assets embedded in the binary
+- An `iced` desktop GUI with a rotatable 3D chessboard, a 2D board, timed
+  player-versus-engine games, FEN loading, and move and evaluation history
 
 ## Quick Start
 
-Requires a current stable Rust toolchain with Cargo.
+With a current stable Rust toolchain and Cargo, launch the GUI from the project root.
 
 ```sh
-git clone https://github.com/ottofreund/rusty_engine.git
-cd rusty_engine
-git switch with-gui
 cargo run --release
 ```
 
-The GUI supports player-side selection, player-versus-engine play, promotion
-selection, FEN loading, legal-move highlighting, and game-over dialogs.
+The GUI starts in 3D when Iced uses wgpu. It generates the piece meshes and
+wood grain locally. Iced's software backend uses the [2D board](.github/board_demo_img.png).
 
-To run the deterministic OpenBench workload and exit, use the engine binary.
+- Click a piece, then a highlighted square to move. Choose a piece when promoting.
+- Drag with the right mouse button to rotate and tilt the camera. Open **View**
+  to flip the board, reset the camera, or switch between 3D and 2D.
+- In **Game**, choose a side and time control before starting from **Default
+  Position** or **From FEN**. The 3D camera faces your side.
+- Open **History** to inspect moves and evaluations. Use the left and right
+  arrow keys to step through positions. Return to the latest move to play.
+
+To run the deterministic OpenBench workload and exit, use either launcher.
 
 ```sh
+cargo run --release -- bench
 cargo run --release --bin rusty_engine -- bench
 ```
 
@@ -156,6 +162,11 @@ perft, incremental NNUE evaluation, static exchange evaluation, search and
 cancellation, transposition-table behavior, incremental Zobrist hashing,
 threefold repetition, special-move make/unmake round trips, and GUI game state.
 Perft and timing tests can take noticeably longer than the other tests.
+
+With a wgpu adapter, run `cargo test --lib render_preview -- --ignored` to
+exercise 3D picking in the full GUI and render the starting position, a rotated
+view with history, and the 2D board to `target/preview{0,1,2}.png`. This works
+without a window server.
 
 The optional Python trainer and exporter parity tests require TensorFlow, as
 described in the [NNUE training guide](src/nnue/README.md).

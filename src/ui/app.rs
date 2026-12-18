@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 use super::clock::{Clocks, TimeControl};
 use crate::search::search_config::{SearchConfig, SearchMode};
 use iced::{event, keyboard, Task};
+use super::board3d::{self, Camera};
 use super::move_arrow::MoveArrow;
 use super::history::{History, Navigation};
 use iced::widget::image::Handle;
@@ -24,16 +25,25 @@ use crate::repr::{_move, bitboard, types::*};
 
 use super::search_worker::SearchWorker;
 
+fn theme() -> iced::Theme {
+    iced::Theme::custom("Walnut", iced::theme::Palette {
+        background: iced::color!(0x242323),
+        text: iced::color!(0xF5EFE6),
+        primary: iced::color!(0xDFB57C),
+        ..iced::theme::Palette::DARK
+    })
+}
+
 pub fn run_fr() -> iced::Result {
-    let size = Size::new(1160.0, 728.0);
+    let size = Size::new(1024.0, 820.0);
 
     iced::application(|| AppState::default(), update, view)
+        .title("Rusty Engine")
+        .theme(theme())
         .subscription(AppState::subscription)
         .window(iced::window::Settings {
             size,
-            min_size: Some(size),
-            max_size: Some(size),
-            resizable: false,
+            min_size: Some(Size::new(944.0, 704.0)),
             ..Default::default()
         })
         .run()
@@ -48,6 +58,10 @@ pub struct AppState {
     thinking_frame: usize,
     history: History,
     show_evaluation_history: bool,
+    show_history: bool,
+    board_3d: bool,
+    supports_3d: bool,
+    camera: Camera,
     image_handle: ImageHandle,
     selection_target_sqrs: Vec<u32>,
     fen_input: String,
@@ -73,6 +87,10 @@ impl Default for AppState {
             promotion_target_square: None,
             history: History::default(),
             show_evaluation_history: true,
+            show_history: false,
+            board_3d: true,
+            supports_3d: true,
+            camera: Camera::default(),
             image_handle: ImageHandle::default(),
             selection_target_sqrs: Vec::new(),
             fen_input: String::new(),
@@ -104,35 +122,51 @@ impl AppState {
     }
 
     fn render_main_container(&self) -> Element<'_, Message, iced::Theme, iced::Renderer> {
-        let mut sidebar = column![];
+        let board = self.history.board(&self.game);
+        let status = if !self.history.is_live() {
+            "Reviewing moves"
+        } else if self.is_over() {
+            "Game over"
+        } else if let Some(label) = self.thinking_label() {
+            label
+        } else if board.turn == WHITE {
+            "White to move"
+        } else {
+            "Black to move"
+        };
+        let mut center = row![text(status).size(15)].align_y(iced::Center).spacing(20);
         if let Some(clocks) = &self.clocks {
             let now = Instant::now();
             for (side, name) in [(WHITE, "White"), (BLACK, "Black")] {
                 let remaining = clocks.remaining(side, now);
                 let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-                let label = text(format!("{name}   {}:{:02}", secs / 60, secs % 60)).size(22);
+                let label = text(format!("{name}   {}:{:02}", secs / 60, secs % 60)).size(15);
                 let active = clocks.active.is_some_and(|(turn, _)| turn == side);
-                sidebar = sidebar.push(container(label).padding([4, 16]).width(280)
+                center = center.push(container(label).padding([4, 10])
                     .style(if active { container::primary } else { container::transparent }));
             }
         }
-        sidebar = sidebar.push(self.history.view(
-            &self.game,
-            self.thinking_label(),
-            self.show_evaluation_history,
-        ));
-        let main_content = column![
-            container(self.render_menu_bar()).padding([8, 24]),
-            container(
-                row![self.render_board(), sidebar]
-                    .spacing(24)
-                    .height(8 * SQR_SIZE),
-            )
-            .padding(24)
-            .center(iced::Length::Fill),
-        ]
-        .width(iced::Length::Fill)
-        .height(iced::Length::Fill);
+        let history = button(text("History").size(15))
+            .style(if self.show_history { button::primary } else { button::text })
+            .on_press(Message::ToggleHistory(!self.show_history));
+        let toolbar = row![
+            container(self.render_menu_bar()).width(iced::Fill),
+            center,
+            container(history).align_right(iced::Fill),
+        ].align_y(iced::Center).padding([7, 18]);
+        let chessboard = if self.board_3d {
+            board3d::view(board, self.camera, self.selected_square, &self.selection_target_sqrs,
+                self.history.last_engine_move(&self.game))
+        } else {
+            container(self.render_board()).center(iced::Fill).into()
+        };
+        let mut content = row![chessboard].height(iced::Fill);
+        if self.show_history {
+            content = content.push(self.history.view(
+                &self.game, self.thinking_label(), self.show_evaluation_history,
+            ));
+        }
+        let main_content = column![toolbar, content];
         let promotion_dialog = dialog(self.show_promotion_dialog, main_content, pick_list(PROMOTION_OPTIONS, Some(PROMOTION_OPTIONS[0]), Message::PromotionSelected))
             .title("Promotion")
             .width(300.0)
@@ -282,15 +316,25 @@ impl AppState {
             .padding(20.0)
             .spacing(10.0),
         );
+        let mut options = vec![
+            Item::new(iced::widget::checkbox(self.board_3d)
+                .label("3D board").on_toggle_maybe(self.supports_3d.then_some(Message::Toggle3d))),
+            Item::new(iced::widget::checkbox(self.show_evaluation_history)
+                .label("Evaluation history").on_toggle(Message::EvaluationHistoryToggled)),
+        ];
+        if self.board_3d {
+            let mut flipped = self.camera;
+            flipped.flipped = !flipped.flipped;
+            options.extend([
+                Item::new(button("Flip board").on_press(Message::CameraChanged(flipped))),
+                Item::new(button("Reset camera").on_press(Message::CameraChanged(
+                    Camera { flipped: self.user_side == BLACK, ..Camera::default() }
+                ))),
+                Item::new(text("Right-drag to rotate").size(14)),
+            ]);
+        }
         let view_menu = Item::with_menu(
-            text("View"),
-            Menu::new(vec![Item::new(
-                iced::widget::checkbox(self.show_evaluation_history)
-                    .label("Evaluation history")
-                    .on_toggle(Message::EvaluationHistoryToggled),
-            )])
-            .width(iced::Length::Shrink)
-            .padding(12.0),
+            text("View"), Menu::new(options).width(212).spacing(10).padding(14),
         );
         MenuBar::new(vec![game_dd, view_menu]).spacing(16.0).into()
     }
@@ -394,7 +438,27 @@ fn update_at(state: &mut AppState, msg: Message, time: impl Fn() -> Instant) -> 
     }
     let previous_length = state.game.position.played_moves_stack.len();
     match msg {
+        Message::CameraChanged(camera) => {
+            state.camera = camera;
+            return Task::none();
+        }
+        Message::SoftwareRenderer => {
+            state.supports_3d = false;
+            state.board_3d = false;
+            return Task::none();
+        }
+        Message::Toggle3d(enabled) => {
+            state.board_3d = state.supports_3d && enabled;
+            return Task::none();
+        }
+        Message::ToggleHistory(visible) => {
+            state.show_history = visible;
+            return state.history.follow_selection();
+        }
         Message::EvaluationHistoryToggled(visible) => {
+            if visible {
+                state.show_history = true;
+            }
             state.show_evaluation_history = visible;
             return Task::none();
         }
@@ -489,6 +553,7 @@ fn update_at(state: &mut AppState, msg: Message, time: impl Fn() -> Instant) -> 
             state.game.import_position(position);
             state.active_search = None;
             state.user_side = state.input_side;
+            state.camera.flipped = state.user_side == BLACK;
             state.history.reset(first_move);
             state.reset_state_inputs();
             state.reset_game_end_dialog();
@@ -602,7 +667,7 @@ fn input_button_style(white: bool, selected: bool) -> iced::widget::button::Styl
         main_color = Color::BLACK;
     }
     if selected {
-        border_color = Color::from_rgb(0.0, 1.0, 0.0);
+        border_color = iced::color!(0xDFB57C);
     } else {
         border_color = Color::TRANSPARENT;
     }
@@ -882,3 +947,6 @@ mod tests {
         assert!(state.show_game_end_dialog);
     }
 }
+
+#[cfg(test)]
+mod preview;
