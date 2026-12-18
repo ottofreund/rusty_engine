@@ -54,6 +54,8 @@ principal-variation search, and a UCI command-line interface.
 
 - Incremental NNUE evaluation using the embedded `src/nnue/network.nnue` weights
   for search, benchmarking, and self-play data generation
+- Two perspectives with 768 piece-square features, a shared 256-unit hidden
+  layer, 16-bit accumulators, and a 32-bit output sum
 
 ### Interfaces
 
@@ -108,20 +110,34 @@ To launch the desktop GUI, run `cargo run --release` on the `with-gui` branch.
 It supports player-side and promotion selection, legal-move highlighting, and
 game-over dialogs.
 
+## NNUE development
+
+The engine can generate training positions through resumable self-play using
+fixed-depth searches or soft node budgets, with optional FEN or EPD opening
+books and per-book game shares.
+
+The [NNUE training guide](src/nnue/README.md) describes the current network,
+TensorFlow trainer, and quantized weight export. Replace the embedded
+`src/nnue/network.nnue` file and rebuild the engine to use newly trained weights.
+
 ## Architecture
 
 - **`repr`** is the chess core: bitboards, compact moves, `Board` state,
   reversible `Position` state, magic sliding attacks, and legal move generation.
 - **`search`** owns the PVS/LMR searcher, per-search state and configuration,
-  evaluation, static exchange evaluation, move ordering, and the transposition
-  table.
+  static exchange evaluation, move ordering, and the transposition table.
+- **`nnue`** contains the embedded network, incremental accumulators, and output
+  evaluation, as well as the Python trainer and weight exporter.
+- **`datagen`** handles opening sampling, parallel self-play, resumable game
+  generation, and publication of training datasets.
 - **`game`** provides `Game` for tracked player-versus-engine games and `CpuGame`
   for importing or incrementally synchronizing UCI positions.
 - **`uci`** parses commands, manages UCI options, and runs cancellable searches
   on a worker thread.
 - **`utils`** provides FEN conversion and Zobrist hashing.
 - **`main.rs`** starts the UCI front end by default and runs the OpenBench
-  workload when invoked with `bench`.
+  workload, self-play data generation, or opening generation when invoked with
+  `bench`, `datagen`, or `genfens`.
 
 ## Testing
 
@@ -130,10 +146,14 @@ cargo test -- --test-threads=1
 ```
 
 The suite covers move encoding, FEN handling, UCI parsing, move generation and
-perft, evaluation, static exchange evaluation, search and cancellation,
-transposition-table behavior, incremental Zobrist hashing, threefold repetition,
-and special-move make/unmake round trips. Perft and timing tests can take
-noticeably longer than the other tests.
+perft, incremental NNUE evaluation, static exchange evaluation, search and
+cancellation, transposition-table behavior, incremental Zobrist hashing,
+threefold repetition, special-move make/unmake round trips, and self-play data
+generation and resumption.
+Perft, timing, and datagen tests can take noticeably longer than the other tests.
+
+The optional Python trainer and exporter parity tests require TensorFlow, as
+described in the [NNUE training guide](src/nnue/README.md).
 
 Ignored fixed-depth, consecutive-search, and timed-search benchmarks can be run
 with:
@@ -150,5 +170,5 @@ are printed afterward.
 ## Remaining Work
 
 Planned work includes multithreaded search, search extensions, richer positional
-terms, large-page allocation for the
-transposition table, and full UCI pondering with `go ponder` and `ponderhit`.
+terms, large-page allocation for the transposition table, and full UCI pondering
+with `go ponder` and `ponderhit`.
