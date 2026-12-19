@@ -7,6 +7,7 @@ pub enum Message {
     SoftwareRenderer,
     ToggleHistory(bool),
     SquareClicked(u32),
+    PieceDropped(u32, Option<u32>),
     Unmake,
     NewFenPosPressed, //takes fen_str and side (0 white 1 black)
     NewDefaultPosPressed,

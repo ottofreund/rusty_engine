@@ -231,11 +231,12 @@ impl shader::Primitive for Scene {
             pass.draw_indexed(pipeline.ranges[0].clone(), 0, 0..1);
             for (i, &[piece, ..]) in self.squares.iter().enumerate() {
                 if piece != 0 {
-                    let instance = i as u32 + 1;
+                    // Draw each piece and its mirror image together.
+                    let instance = 2 * i as u32 + 1;
                     pass.draw_indexed(
                         pipeline.ranges[1 + (piece as usize - 1) % 6].clone(),
                         0,
-                        instance..instance + 1,
+                        instance..instance + 2,
                     );
                 }
             }

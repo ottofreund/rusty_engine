@@ -2,12 +2,12 @@ use std::time::{Duration, Instant};
 use super::clock::{Clocks, TimeControl};
 use crate::search::search_config::{SearchConfig, SearchMode};
 use iced::{event, keyboard, Task};
-use super::board3d::{self, Camera};
+use super::board3d::Camera;
+use super::board_view::BoardView;
 use super::move_arrow::MoveArrow;
 use super::history::{History, Navigation};
-use iced::widget::image::Handle;
 
-use iced::widget::{button, column, container, row, stack, text, Button, Image, TextInput, pick_list};
+use iced::widget::{button, column, container, row, stack, text, Button, TextInput, pick_list};
 use iced::{Border, Color, Element, Shadow, Size, Subscription};
 
 use iced_aw::{menu::*, Menu, MenuBar};
@@ -19,9 +19,8 @@ use crate::ui::messages::Message::{ErrorAcknowledged, GameEndAcknowledged};
 use crate::ui::messages::*;
 
 use crate::game::game::Game;
-use crate::repr::board::{RANKS};
 use crate::repr::position::Position;
-use crate::repr::{_move, bitboard, types::*};
+use crate::repr::{_move, types::*};
 
 use super::search_worker::SearchWorker;
 
@@ -154,11 +153,25 @@ impl AppState {
             center,
             container(history).align_right(iced::Fill),
         ].align_y(iced::Center).padding([7, 18]);
+        let last = self.history.last_engine_move(&self.game);
+        let chessboard = Element::new(BoardView {
+            board,
+            camera: self.camera,
+            selected: self.selected_square,
+            targets: &self.selection_target_sqrs,
+            last,
+            flat: (!self.board_3d).then_some(&self.image_handle),
+            playable: self.can_play(),
+        });
         let chessboard = if self.board_3d {
-            board3d::view(board, self.camera, self.selected_square, &self.selection_target_sqrs,
-                self.history.last_engine_move(&self.game))
+            chessboard
         } else {
-            container(self.render_board()).center(iced::Fill).into()
+            let mut layers = stack![chessboard];
+            if let Some(mov) = last {
+                layers = layers.push(iced::widget::canvas(MoveArrow(mov))
+                    .width(iced::Fill).height(iced::Fill));
+            }
+            container(layers).center(iced::Fill).into()
         };
         let mut content = row![chessboard].height(iced::Fill);
         if self.show_history {
@@ -194,78 +207,6 @@ impl AppState {
             .width(300.0)
             .height(200.0);
         return game_end_dialog.into();
-    }
-
-    fn render_board(&self) -> Element<'static, Message, iced::Theme, iced::Renderer> {
-        let mut rows = column!();
-        for i in (0..8).rev() {
-            rows = rows.push(self.render_row(i));
-        }
-        let board = stack![rows];
-        match self.history.last_engine_move(&self.game) {
-            Some(mov) => board.push(iced::widget::canvas(MoveArrow(mov))
-                .width(iced::Length::Fill)
-                .height(iced::Length::Fill)).into(),
-            None => board.into(),
-        }
-    }
-    fn render_row(&self, row_idx: i32) -> Element<'static, Message, iced::Theme, iced::Renderer> {
-        let mut row = row![];
-        let mut s: i32 = row_idx * 8;
-        let e: i32 = s + 8;
-        while s < e {
-            row = row.push(self.render_square(s as u32));
-            s += 1;
-        }
-        return row.into();
-    }
-
-    fn render_square(&self, square: u32) -> Element<'static, Message, iced::Theme, iced::Renderer> {
-        let is_light = (square / 8 + square % 8) % 2 != 0;
-        let is_selected = self.selected_square == Some(square);
-        let is_targeted: bool =
-            self.selected_square.is_some() && self.selection_target_sqrs.contains(&square);
-
-        let bg_color = if is_selected {
-            SELECTED_SQUARE_COLOR
-        } else if is_light {
-            LIGHT_SQR_COLOR
-        } else {
-            DARK_SQR_COLOR
-        };
-        let img_handle: Option<Handle> = self.get_img_for_square(square);
-
-        let btn = match img_handle {
-            Some(handle) => button(Image::new(handle).width(SQR_SIZE).height(SQR_SIZE)),
-            None => button(text("").width(SQR_SIZE).height(SQR_SIZE).center()),
-        }
-        .width(SQR_SIZE)
-        .height(SQR_SIZE)
-        .style(move |_theme, _status| {
-            let mut style = iced::widget::button::Style::default();
-            style.background = Some(iced::Background::Color(bg_color));
-            style
-        })
-        .on_press(Message::SquareClicked(square));
-
-        let content: Element<'static, Message, iced::Theme, iced::Renderer>;
-        if is_targeted {
-            if self
-                .game
-                .position
-                .board
-                .is_occupied_by(square, self.game.position.board.turn ^ 1)
-            {
-                let handle: Handle = self.image_handle.target_circle_handle.clone();
-                content = stack!(btn, Image::new(handle).width(SQR_SIZE).height(SQR_SIZE)).into();
-            } else {
-                let handle: Handle = self.image_handle.target_ball_handle.clone();
-                content = stack!(btn, Image::new(handle).width(SQR_SIZE).height(SQR_SIZE)).into();
-            }
-        } else {
-            content = btn.into();
-        }
-        container(content).width(SQR_SIZE).height(SQR_SIZE).into()
     }
 
     fn render_menu_bar(&self) -> Element<'_, Message, iced::Theme, iced::Renderer> {
@@ -339,31 +280,30 @@ impl AppState {
         MenuBar::new(vec![game_dd, view_menu]).spacing(16.0).into()
     }
 
-    fn get_img_for_square(&self, sqr: u32) -> Option<Handle> {
-        let owner: u32;
-        let board = self.history.board(&self.game);
-        if board.is_white_occupied(sqr) {
-            owner = WHITE;
-        } else if board.is_black_occupied(sqr) {
-            owner = BLACK;
-        } else {
-            return None;
-        }
-        let piece_type: u32 = board.get_piece_type_at(sqr, owner);
-        return Some(self.image_handle.img_handles[piece_type as usize].clone());
+    fn can_play(&self) -> bool {
+        self.history.is_live() && !self.is_over() && !self.is_cpu_turn()
+            && !self.show_promotion_dialog && self.error.is_none()
     }
 
-    fn update_selection_targets(&mut self) {
-        match self.selected_square {
-            Some(sqr) => {
-                self.selection_target_sqrs.clear();
-                self.game.position.legal_moves().iter().for_each(|mov| {
-                    if _move::get_init(*mov) == sqr {
-                        self.selection_target_sqrs.push(_move::get_target(*mov));
-                    }
-                })
-            }
-            None => {}
+    fn select(&mut self, square: Option<u32>) {
+        self.selected_square = square;
+        self.selection_target_sqrs.clear();
+        if let Some(from) = square {
+            self.selection_target_sqrs.extend(self.game.position.legal_moves().iter().copied()
+                .filter(|&m| _move::get_init(m) == from)
+                .map(_move::get_target));
+        }
+    }
+
+    fn play_to(&mut self, from: u32, to: u32) {
+        if self.game.position.legal_moves().iter().any(|&m|
+            _move::get_init(m) == from && _move::get_target(m) == to && _move::is_promotion(m))
+        {
+            self.show_promotion_dialog = true;
+            self.promotion_target_square = Some(to);
+        } else {
+            let _ = self.game.try_make_move(from, to, None);
+            self.reset_state_inputs();
         }
     }
 
@@ -393,9 +333,8 @@ impl AppState {
 
     pub fn reset_state_inputs(&mut self) {
         self.fen_input = String::new();
-        self.selected_square = None;
+        self.select(None);
         self.promotion_target_square = None;
-        self.selection_target_sqrs.clear();
     }
 
     pub fn is_cpu_turn(&self) -> bool {
@@ -430,8 +369,7 @@ fn update_at(state: &mut AppState, msg: Message, time: impl Fn() -> Instant) -> 
     if state.clocks.as_mut().is_some_and(|clocks| clocks.check_flag(now)) {
         state.game.searcher.cancel();
         state.active_search = None;
-        state.selected_square = None;
-        state.selection_target_sqrs.clear();
+        state.select(None);
         state.promotion_target_square = None;
         state.show_promotion_dialog = false;
         state.sync_game_end_dialog();
@@ -467,59 +405,35 @@ fn update_at(state: &mut AppState, msg: Message, time: impl Fn() -> Instant) -> 
                 return Task::none();
             }
             if state.history.navigate(action, previous_length) {
-                state.selected_square = None;
-                state.selection_target_sqrs.clear();
+                state.select(None);
                 if !matches!(action, Navigation::Select(_)) {
                     return state.history.follow_selection();
                 }
             }
             return Task::none();
         }
-        Message::SquareClicked(_) | Message::SearchStart if !state.history.is_live() => {
-            return Task::none();
+        Message::SearchStart if !state.history.is_live() => return Task::none(),
+        Message::SquareClicked(square) => {
+            if !state.can_play() {
+                return Task::none();
+            }
+            let board = &state.game.position.board;
+            if state.selected_square == Some(square) {
+                state.select(None);
+            } else if board.is_occupied_by(square, board.turn) {
+                state.select(Some(square));
+            } else if let Some(from) = state.selected_square {
+                state.play_to(from, square);
+            }
         }
-        Message::SquareClicked(sqr) => {
-            if !state.is_over() && !state.is_cpu_turn() && !state.show_promotion_dialog {
-                match state.selected_square {
-                    Some(selected_sqr) => {
-                        if selected_sqr == sqr {
-                            //unselect
-                            state.selected_square = None;
-                        } else {
-                            let moved_piece: Option<u32> = state.game.position.board.lift_piece_type_at(selected_sqr, state.game.position.board.turn);
-                            match moved_piece {
-                                Some(piece) => {
-                                    if ((piece == W_PAWN && bitboard::contains_square(RANKS[6], selected_sqr) && state.game.position.board.turn == WHITE)  ||
-                                       ( piece == B_PAWN && bitboard::contains_square(RANKS[1], selected_sqr) && state.game.position.board.turn == BLACK)) &&
-                                         state.game.exists_move(selected_sqr, sqr)
-                                    {
-                                        state.show_promotion_dialog = true;
-                                        state.promotion_target_square = Some(sqr);
-                                    } else { //non-promotion
-                                        match state.game.try_make_move(selected_sqr, sqr, None) {
-                                            Ok(_) => {}
-                                            Err(_) => {} //tried illegal move
-                                        }
-                                        state.reset_state_inputs();
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                    None => {
-                        let mover_occupied: u64;
-                        if state.game.position.board.turn == WHITE {
-                            mover_occupied = state.game.position.board.white_occupation;
-                        } else {
-                            mover_occupied = state.game.position.board.black_occupation;
-                        }
-                        if bitboard::contains_square(mover_occupied, sqr) {
-                            state.selected_square = Some(sqr);
-                            state.update_selection_targets();
-                        } //else not valid selection
-                    }
-                }
+        Message::PieceDropped(from, target) => {
+            if !state.can_play() || state.selected_square != Some(from) {
+                return Task::none();
+            }
+            if let Some(to) = target.filter(|s| state.selection_target_sqrs.contains(s)) {
+                state.play_to(from, to);
+            } else {
+                state.select(None);
             }
         }
         Message::FenContentChanged(new_str) => {
@@ -685,10 +599,6 @@ fn input_button_style(white: bool, selected: bool) -> iced::widget::button::Styl
 }
 
 const THINKING_LABELS: [&str; 3] = ["Thinking.", "Thinking..", "Thinking..."];
-const LIGHT_SQR_COLOR: iced::Color = iced::Color::from_rgb(0.94, 0.90, 0.86);
-const DARK_SQR_COLOR: iced::Color = iced::Color::from_rgb(0.47, 0.40, 0.30);
-const SELECTED_SQUARE_COLOR: iced::Color = iced::Color::from_rgb(1.0, 1.0, 0.0);
-const SQR_SIZE: u32 = 80;
 const PROMOTION_OPTIONS: [&str; 4] = ["Queen", "Rook", "Bishop", "Knight"];
 
 #[cfg(test)]
@@ -737,6 +647,20 @@ mod tests {
         assert_eq!(state.history.last_engine_move(&state.game), Some(reply));
         let _ = update(&mut state, Message::NewDefaultPosPressed);
         assert!(state.history.evaluations.is_empty());
+    }
+
+    #[test]
+    fn drag_capture_promotes_only_after_choice() {
+        let mut state = AppState::default();
+        state.fen_input = "1r5k/P7/8/8/8/8/8/7K w - - 0 1".into();
+        let _ = update(&mut state, Message::NewFenPosPressed);
+        let _ = update(&mut state, Message::SquareClicked(48));
+        let _ = update(&mut state, Message::PieceDropped(48, Some(57)));
+        assert!(state.show_promotion_dialog);
+        assert!(state.game.position.played_moves_stack.is_empty());
+        let _ = update(&mut state, Message::PromotionSelected("Rook"));
+        assert_eq!(state.game.position.board.lift_piece_type_at(57, WHITE), Some(W_ROOK));
+        assert_eq!(state.game.position.played_moves_stack.len(), 1);
     }
 
     #[test]

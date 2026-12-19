@@ -1,6 +1,7 @@
 struct Scene {
     projection: mat4x4f,
     eye: vec4f,
+    drag: vec4f,
     squares: array<vec4u,64>,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -16,7 +17,9 @@ struct Point {
 
 @vertex
 fn project(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) material: u32,
-           @builtin(instance_index) index: u32) -> Point {
+           @builtin(instance_index) instance: u32) -> Point {
+    let index = (instance + 1u) / 2u;
+    let reflected = instance > 0u && instance % 2u == 0u;
     var world = p;
     var normal = n;
     var piece = 0u;
@@ -26,12 +29,19 @@ fn project(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) material: 
         let s = select(1., -1., (piece > 6u) != (scene.eye.w > 0.));
         let rotation = vec3f(s,1.,s);
         normal *= rotation;
-        world = p*rotation + vec3f(f32(i%8u)-3.5, 0., 3.5-f32(i/8u));
+        let base = vec3f(f32(i%8u)-3.5, 0., 3.5-f32(i/8u));
+        world = p*rotation + select(base,scene.drag.xyz,index==u32(scene.drag.w));
     } else if material == 4u && scene.eye.w > 0. {
         if p.z > 4. { world.x -= 2.*(floor(p.x)+0.5); }
         else { world.z -= 2.*(floor(p.z)+0.5); }
     }
-    return Point(scene.projection*vec4f(world,1.),world,normal,p,material,piece);
+    if reflected { world.y = -world.y; }
+    var clip = select(scene.projection*vec4f(world,1.),vec4f(p.x,-p.z,0.999,1.),material==0u);
+    // Reflections lie behind the pieces and in front of the playing surface.
+    if material == 1u { clip.z = 0.98 * clip.w; }
+    // Keep the lifted piece visible over a capture.
+    if !reflected && index>0u && index==u32(scene.drag.w) { clip.z *= 0.5; }
+    return Point(clip,world,normal,p,material,piece);
 }
 
 fn hash(p: vec2f) -> f32 {
@@ -48,77 +58,46 @@ fn noise(p: vec2f) -> f32 {
 }
 
 fn grain(p: vec2f) -> f32 {
-    let warp = noise(p*vec2f(1.3,3.8))*0.072 + noise(p*7.)*0.017;
-    let q = vec2f(p.x,p.y+warp);
-    return noise(q*vec2f(1.6,13.))*0.66 + noise(q*vec2f(4.,47.))*0.49
-        + noise(q*vec2f(10.,90.))*0.27 + noise(p*94.)*0.17;
-}
-
-fn shadow(pos: vec2f, view: vec3f) -> f32 {
-    let mirror = vec2f(view.x,-view.z)/view.y;
-    let cell = vec2i(floor(pos));
-    var light = 1.;
-    for(var y=-1; y<=1; y++) {
-        for(var x=-1; x<=1; x++) {
-            let i = cell+vec2i(x,y);
-            if any(i<vec2i(0)) || any(i>=vec2i(8)) { continue; }
-            let piece = scene.squares[i.x+i.y*8].x;
-            if piece == 0u { continue; }
-            let kind = (piece-1u)%6u;
-            let h = array(0.93,1.3,1.32,1.1,1.49,1.59)[kind];
-            let delta = pos-vec2f(i)-0.5;
-            let radius = 0.21+h*0.113;
-            let d = length(delta);
-            let dir = vec2f(0.42,-0.36)*h;
-            let t = clamp(dot(delta,dir)/dot(dir,dir),0.,1.);
-            let side = length(delta-t*dir);
-            let depth = clamp(dot(delta,mirror)/max(0.001,dot(mirror,mirror)),0.,h);
-            let reflection = length(delta-depth*mirror);
-            let strength = select(0.094,-0.165,piece>6u);
-            light += strength*(1.-smoothstep(0.07,0.325,reflection))*(1.-smoothstep(0.8,1.36,d));
-            let contact = 1.-smoothstep(radius*0.83,radius+0.12,d);
-            light *= (1.-0.68*contact)*(1.-0.25*exp(-4.2*d*d))
-                *(1.-(0.58-0.29*t)*(1.-smoothstep(0.05,0.43+0.19*t,side)));
-        }
-    }
-    return light;
+    return noise(p*vec2f(3.,21.))*0.66 + noise(p*vec2f(9.,55.))*0.56
+        + noise(p*95.)*0.36;
 }
 
 fn surface(p: vec3f, material: u32) -> vec3f {
     let pos = vec2f(4.+p.x,4.-p.z);
-    if material == 0u {
-        let d = abs(p.xz-vec2f(0.13,0.14))-4.51;
-        let edge = length(max(d,vec2f(0.)));
-        let falloff = exp(-0.02*dot(p.xz,p.xz));
-        let backdrop = mix(vec3f(0.109,0.112,0.125),vec3f(0.532,0.524,0.515),
-            clamp(0.43-0.082*p.z+0.26*falloff,0.,1.));
-        return (backdrop+noise(p.xz*105.)*0.023)*(1.-0.69*exp(-4.1*edge));
-    }
-    if material == 4u {return vec3f(0.98,0.814,0.584);}
-    if material == 3u {return vec3f(0.84,0.62,0.338);}
-    if material == 6u {return vec3f(0.155,0.072,0.042);}
+    if material == 4u {return vec3f(0.628,0.52,0.405);}
     if material == 2u {
         let uv = select(p.xz,p.zx,abs(p.x)>abs(p.z));
-        let wood = vec3f(0.518,0.305,0.167)+grain(uv*vec2f(0.62,1.))*vec3f(0.203,0.163,0.116);
-        return wood*select(0.65,1.,p.y > -0.07);
+        let stripe = abs(uv.y);
+        let rings = noise(vec2f(0.,stripe*97.))*0.085 + noise(vec2f(0.,stripe*24.))*0.065;
+        let wood = vec3f(0.499,0.37,0.24)+rings+grain(uv)*0.049;
+        return wood*select(0.28,1.,p.y >= -0.001);
     }
     let id = vec2u(clamp(pos,vec2f(0.),vec2f(7.999)));
     let data = scene.squares[id.x+8u*id.y];
     let dark = (id.x+id.y)%2u == 0u;
-    var uv = pos+hash(vec2f(id))*21.;
-    if !dark {uv.y += noise(uv*vec2f(3.2,5.1))*0.149 + noise(uv*8.)*0.036;}
-    var wood = select(vec3f(0.868,0.702,0.493),vec3f(0.445,0.205,0.151),dark);
-    wood += grain(uv)*select(vec3f(0.213,0.233,0.209),vec3f(0.158,0.108,0.08),dark);
+    var wood: vec3f;
+    if dark {
+        wood = vec3f(0.32,0.18,0.16)+grain(pos.yx)*vec3f(0.092,0.042,0.029);
+    } else {
+        let uv = fract(pos);
+        let wave = 0.012*noise(uv*14.);
+        let curl = noise(uv*vec2f(4.,6.));
+        let figure = grain(uv+vec2f(0.,wave))*0.72+0.65*curl
+            + 0.29*sin(uv.x*34.+uv.y*26.+curl*6.)*smoothstep(0.15,0.65,uv.y);
+        wood = vec3f(0.686,0.57,0.413)+figure*vec3f(0.166,0.219,0.206);
+    }
     let cell = abs(fract(pos)-0.5);
-    let edge = max(cell.x,cell.y);
-    wood *= 1.-0.16*smoothstep(0.485,0.5,edge);
     if data.w>0u { wood = mix(wood,vec3f(1.,0.72,0.15),0.38); }
     if data.y>0u { wood = mix(wood,vec3f(1.,0.79,0.21),0.68); }
-    wood *= shadow(pos,normalize(scene.eye.xyz-p));
-    if data.z>0u {
-        let d = select(length(cell)-0.123,abs(length(cell)-0.438)-0.036,data.x>0u);
-        wood = mix(wood,vec3f(0.112,0.258,0.199),0.85*(1.-smoothstep(0.,0.024,d)));
-        wood = mix(wood,vec3f(0.595,0.928,0.71),1.-smoothstep(-0.034,-0.006,d));
+    if data.x > 0u && id.x + 8u*id.y + 1u != u32(scene.drag.w) {
+        let radius = array(0.30,0.35,0.335,0.33,0.41,0.42)[(data.x-1u)%6u];
+        wood *= 0.84 + 0.16*smoothstep(radius-0.01,radius+0.045,length(cell));
+    }
+    if data.z > 0u {
+        let hover = data.z == 2u;
+        let radius = select(0.34,0.50,data.x > 0u || hover);
+        let shadow = 1. - smoothstep(radius-0.25,radius,length(cell));
+        wood *= 1. - select(0.34,0.48,hover)*shadow;
     }
     return wood;
 }
@@ -127,41 +106,36 @@ fn surface(p: vec3f, material: u32) -> vec3f {
 fn shade(v: Point) -> @location(0) vec4f {
     let p = v.world;
     let n = normalize(v.normal);
-    let view = normalize(scene.eye.xyz-p);
-    let key = normalize(vec3f(-0.53,1.,-0.45));
-    let diffuse = max(dot(key,n),0.);
     var color: vec3f;
-    if v.piece == 0u {
+    if v.material == 0u {
+        let horizon = -0.035+0.145*p.x*p.x;
+        color = vec3f(select(0.252,0.275-0.295*p.z,-p.z>horizon));
+    } else if v.piece == 0u {
         color = surface(p,v.material);
-        if v.material != 0u {
-            color *= (0.636+0.5*diffuse)*(1.-0.013*p.x-0.017*p.z);
-            color += vec3f(1.,0.874,0.74)*0.082*pow(max(dot(n,normalize(key+view)),0.),36.);
-        }
     } else {
-        let dark = v.piece>6u;
-        let g = grain(vec2f(p.y,p.x+0.32*p.z)*1.27);
-        var base = select(vec3f(0.908,0.69,0.418),vec3f(0.19,0.125,0.099),dark);
-        base *= 1.+0.184*g;
-        if v.material == 6u {base *= 0.19;}
-        if v.material == 7u {
-            let cut = v.local.x-0.704*(v.local.y-1.024)+0.032;
-            if abs(cut)<0.029 && v.local.y>1.024 {base *= 0.13;}
+        let dark = v.piece > 6u;
+        let ray = scene.eye.xyz - p;
+        let view = normalize(select(ray, vec3f(ray.x,-ray.y,ray.z), p.y < 0.));
+        let key = normalize(vec3f(-0.30,1.,0.015));
+        let diffuse = max(dot(n,key),0.);
+        let gloss = max(dot(n,normalize(key+view)),0.);
+        let bounce = max(dot(reflect(-view,n),normalize(vec3f(-0.49,-0.27,0.83))),0.);
+        let g = grain(vec2f(v.local.x, v.local.y-0.7*v.local.z)*1.7)
+            + noise(v.local.xz*83.)*0.82;
+        let ambient = select(vec3f(0.196,0.147,0.082),vec3f(0.039,0.019,0.012),dark);
+        let wood = select(vec3f(0.439,0.323,0.183),vec3f(0.096,0.051,0.035),dark);
+        color = (ambient + wood*diffuse)*(1.+0.20*g);
+        color += vec3f(1.,0.95,0.90)*select(0.14,0.36,dark)*pow(gloss,select(22.,12.,dark));
+        color += vec3f(1.,0.83,0.56)*select(0.09,0.024,dark)*pow(bounce,19.);
+        let rim = pow(1.-saturate(dot(n,view)),4.);
+        color += vec3f(1.,0.86,0.68)*select(0.13,0.026,dark)*rim;
+        if v.material == 6u { color = ambient; }
+        if p.y < 0. {
+            let hit = p - ray*(p.y/ray.y);
+            if any(abs(hit.xz) > vec2f(4.)) { discard; }
+            let board = surface(hit,1u);
+            color = mix(board,color,0.25*(1.-0.45*max(-n.y,0.)));
         }
-        let bounce = max(dot(n,normalize(vec3f(0.84,0.16,0.7))),0.);
-        var ao = (0.62+0.38*smoothstep(0.,0.29,p.y))*(0.78+0.22*n.y);
-        let kind = (v.piece-1u)%6u;
-        let neck = array(0.544,0.33,0.822,0.85,0.96,1.008)[kind];
-        ao *= 1.-0.316*exp(-abs(p.y-neck)*14.);
-        if kind == 5u && p.y>1.35 && p.y<1.42 {ao *= 0.59;}
-        if kind == 5u && p.y>=1.42 {ao *= select(0.326,1.91,dark);}
-        if kind == 4u && p.y>1.22 && length(v.local.xz)<0.214 {ao *= 0.72;}
-        color = base*(0.483+0.66*diffuse+0.286*bounce)*ao;
-        let reflectDir = reflect(-view,n);
-        let strip = pow(max(dot(reflectDir,normalize(vec3f(-0.91,0.38,0.06))),0.),14.);
-        let rim = pow(max(dot(reflectDir,normalize(vec3f(0.77,0.47,-0.41))),0.),18.);
-        let gloss = pow(max(dot(n,normalize(view+key)),0.),55.);
-        color += vec3f(1.,0.9,0.778)*(0.323*gloss+0.312*strip+0.33*rim)*ao;
-        color += vec3f(0.24,0.216,0.194)*pow(1.-clamp(dot(view,n),0.,1.),3.);
     }
     return vec4f(color,1.);
 }

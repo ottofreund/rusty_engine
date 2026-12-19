@@ -1,4 +1,5 @@
 mod board3d;
+mod board_view;
 pub mod app;
 pub mod image_handle;
 pub mod messages;

@@ -88,7 +88,9 @@ cargo run --release
 The GUI starts in 3D when Iced uses wgpu. It generates the piece meshes and
 wood grain locally. Iced's software backend uses the [2D board](.github/board_demo_img.png).
 
-- Click a piece, then a highlighted square to move. Choose a piece when promoting.
+- Drag a piece onto a highlighted square, or click the piece and then its
+  destination. Dropping outside the legal squares cancels the drag. Choose a
+  piece when promoting.
 - Drag with the right mouse button to rotate and tilt the camera. Open **View**
   to flip the board, reset the camera, or switch between 3D and 2D.
 - In **Game**, choose a side and time control before starting from **Default
@@ -164,9 +166,9 @@ threefold repetition, special-move make/unmake round trips, and GUI game state.
 Perft and timing tests can take noticeably longer than the other tests.
 
 With a wgpu adapter, run `cargo test --lib render_preview -- --ignored` to
-exercise 3D picking in the full GUI and render the starting position, a rotated
-view with history, and the 2D board to `target/preview{0,1,2}.png`. This works
-without a window server.
+exercise picking and dragging in the full GUI. It renders the starting position,
+a rotated view with history, the 2D board, and a pawn being dragged to e4 in
+`target/preview{0,1,2,3}.png`. This works without a window server.
 
 The optional Python trainer and exporter parity tests require TensorFlow, as
 described in the [NNUE training guide](src/nnue/README.md).
