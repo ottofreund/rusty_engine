@@ -19,6 +19,7 @@ OUTPUT_WEIGHT_SCALE = 64
 # Train in units of four pawns and convert back to centipawns on export.
 SCORE_SCALE = 400
 DEFAULT_WDL_WEIGHT = 0.75
+DEFAULT_LEARNING_RATE = 0.001
 
 
 @keras.utils.register_keras_serializable(package="rusty_engine")
@@ -43,7 +44,7 @@ def build_model(learning_rate):
             name="score",
         ),
     ])
-    model.compile(optimizer=keras.optimizers.SGD(learning_rate=learning_rate), loss=sigmoid_mse)
+    model.compile(optimizer=keras.optimizers.Adam(learning_rate=learning_rate), loss=sigmoid_mse)
     return model
 
 
@@ -158,7 +159,10 @@ def main():
     parser.add_argument("--checkpoint-interval", type=int, default=5,
                         help="epochs between intermediate NNUE exports (default: %(default)s)")
     parser.add_argument("--resume", type=Path, help="continue from a final .epoch-N.keras checkpoint")
-    parser.add_argument("--learning-rate", type=float, help="SGD rate (default: 0.01 or saved rate on resume)")
+    parser.add_argument("--learning-rate", type=float,
+                        help=f"initial rate (default: {DEFAULT_LEARNING_RATE} or saved rate on resume)")
+    parser.add_argument("--decay-epochs", type=int,
+                        help="total cosine decay duration for staged training (default: --epochs)")
     parser.add_argument("--wdl-weight", type=float, default=DEFAULT_WDL_WEIGHT,
                         help="game result weight from 0 to 1 (default: %(default)s)")
     args = parser.parse_args()
@@ -166,6 +170,9 @@ def main():
         parser.error("wdl-weight must be finite and between 0 and 1")
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("epochs and batch size must be positive")
+    decay_epochs = args.epochs if args.decay_epochs is None else args.decay_epochs
+    if decay_epochs < args.epochs:
+        parser.error("decay-epochs must be at least epochs")
     if args.checkpoint_interval < 1:
         parser.error("checkpoint-interval must be positive")
     if args.learning_rate is not None and (not math.isfinite(args.learning_rate) or args.learning_rate <= 0):
@@ -201,9 +208,16 @@ def main():
             if args.learning_rate is not None:
                 model.optimizer.learning_rate.assign(args.learning_rate)
         else:
-            model = build_model(args.learning_rate or 0.01)
+            model = build_model(args.learning_rate or DEFAULT_LEARNING_RATE)
+
+        rate = model.optimizer.learning_rate
+        initial_rate = float(rate.numpy())
+        use_decay = isinstance(model.optimizer, keras.optimizers.Adam)
 
         for epoch in range(completed + 1, args.epochs + 1):
+            if use_decay:
+                progress = (epoch - 1) / decay_epochs
+                rate.assign(initial_rate * 0.5 * (1 + math.cos(math.pi * progress)))
             squared_error = 0.0
             count = 0
             for inputs, targets in batches(args.dataset, args.batch_size, args.wdl_weight):
@@ -222,6 +236,8 @@ def main():
                 export(model, exports[epoch])
                 print(f"saved {exports[epoch]}", flush=True)
 
+        # Resume recomputes the epoch rate from the original peak.
+        rate.assign(initial_rate)
         save_checkpoint(model, checkpoint)
         print(f"saved {checkpoint}", flush=True)
     except (OSError, ValueError) as error:

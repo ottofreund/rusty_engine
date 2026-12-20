@@ -38,9 +38,14 @@ always use `eval_target`, even when mixed with three-column rows.
 The trainer streams mini-batches in file order and reports RMSE over all
 positions in each epoch in expected-score units (0 to 1). The sigmoid applies
 only during training. The exported network still produces a centipawn score.
-The defaults are 10 epochs, 1,024 positions per batch (`--batch-size`) and
-an SGD learning rate of 0.01 (`--learning-rate`). The trainer includes the
-last partial batch in each epoch.
+The defaults are 10 epochs and 1,024 positions per batch (`--batch-size`).
+The trainer includes the last partial batch in each epoch.
+
+Adam starts at 0.001 (`--learning-rate`) without warmup. At the start of
+each epoch, cosine decay sets the rate to
+`initial_rate * (1 + cos(pi * completed_epochs / decay_epochs)) / 2`.
+The decay duration defaults to `--epochs`, so the last epoch still has a
+positive rate.
 
 ## Exports and resuming training
 
@@ -67,9 +72,16 @@ python3 src/nnue/train.py positions.txt extended.nnue --resume network.epoch-12.
 Keep the `.epoch-N.keras` suffix because the trainer reads the completed
 epoch from it. `--epochs` is the total target. This example trains epochs
 13 through 20, exports `extended.epoch-15.nnue`, then saves `extended.nnue`
-and `extended.epoch-20.keras`. The saved learning rate carries over unless
-you pass `--learning-rate`. To reproduce an uninterrupted run, use the same
-dataset in the same order and repeat any custom batch size and WDL weight.
+and `extended.epoch-20.keras`. The trainer restores Adam's state and uses
+the saved initial rate unless you pass `--learning-rate`. It computes the
+next rate using the completed epoch count and the new decay duration.
+Extending a finished schedule can therefore raise the rate. Older SGD
+checkpoints retain SGD and a constant rate.
+
+To match an uninterrupted 20-epoch run, pass `--decay-epochs 20` on the
+initial 12-epoch run. Keep the dataset order, batch size, WDL weight and
+initial rate the same when resuming. `--decay-epochs` must be at least
+`--epochs` on each invocation.
 
 If training stops early, you can still compare completed `.nnue` exports
 in the engine. Resuming requires a final `.keras` checkpoint.

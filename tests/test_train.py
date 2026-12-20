@@ -60,10 +60,21 @@ class CheckpointTests(unittest.TestCase):
                 for name in expected:
                     self.assertIn(f"saved {directory / name}\n", log)
 
+    def test_adam_cosine_decay(self):
+        rates = []
+
+        def record_rate(model, output):
+            self.assertIsInstance(model.optimizer, keras.optimizers.Adam)
+            rates.append(float(model.optimizer.learning_rate.numpy()))
+
+        with patch("train.export", side_effect=record_rate):
+            self.train("network.nnue", 4, "--checkpoint-interval", "1")
+        np.testing.assert_allclose(rates, [0.001, 0.00085355339, 0.0005, 0.00014644661])
+
     def test_resume_matches_uninterrupted_training(self):
         options = ("--batch-size", "2", "--checkpoint-interval", "2")
         self.train("full.nnue", 5, *options, "--learning-rate", "0.03")
-        self.train("start.nnue", 3, *options, "--learning-rate", "0.03")
+        self.train("start.nnue", 3, *options, "--learning-rate", "0.03", "--decay-epochs", "5")
         log = self.train("end.nnue", 5, *options, "--resume", str(self.root / "start.epoch-3.keras"))
         self.assertEqual(log.count("positions  RMSE"), 2)
         self.assertFalse((self.root / "end.epoch-2.nnue").exists())
@@ -99,7 +110,7 @@ class CheckpointTests(unittest.TestCase):
         for name in ("bad.keras", "net.epoch-0.keras", "net.epoch-3.keras"):
             (self.root / name).touch()
         for option in ("--checkpoint-interval=0", "--checkpoint-interval=-1", "--batch-size=0",
-                       "--learning-rate=nan", "--resume=bad.keras", "--resume=net.epoch-0.keras",
+                       "--decay-epochs=2", "--learning-rate=nan", "--resume=bad.keras", "--resume=net.epoch-0.keras",
                        "--resume=missing.epoch-1.keras", "--resume=net.epoch-3.keras"):
             option = option.replace("--resume=", f"--resume={self.root}/")
             with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
