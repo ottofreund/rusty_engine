@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from tensorflow import keras
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "nnue"))
 from train import HL_SIZE, INPUT_SIZE, batches, build_model, export, features, main
@@ -29,6 +30,81 @@ def fixture_model():
     model.get_layer("hidden").set_weights([weights, biases])
     model.get_layer("score").set_weights([output_weights, np.array([0.125])])
     return model
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.dataset = self.root / "positions.txt"
+        self.dataset.write_text(f"{WHITE_FEN} | 100\n{BLACK_FEN} | -100\n{WHITE_FEN} | 0 | 1.0\n")
+
+    def train(self, name, epochs, *options):
+        args = ["train.py", str(self.dataset), str(self.root / name), "--epochs", str(epochs), *options]
+        with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as log:
+            main()
+        return log.getvalue()
+
+    def test_export_schedule(self):
+        for epochs, snapshots in [(3, []), (5, []), (10, [5]), (12, [5, 10])]:
+            with self.subTest(epochs=epochs):
+                directory = self.root / str(epochs)
+                directory.mkdir()
+                with patch("train.batches", wraps=batches) as stream:
+                    log = self.train(directory / "network.nnue", epochs)
+                self.assertEqual(stream.call_args.args[1], 1024)
+                expected = {"network.nnue", f"network.epoch-{epochs}.keras"}
+                expected.update(f"network.epoch-{epoch}.nnue" for epoch in snapshots)
+                self.assertEqual({p.name for p in directory.iterdir()}, expected)
+                for name in expected:
+                    self.assertIn(f"saved {directory / name}\n", log)
+
+    def test_resume_matches_uninterrupted_training(self):
+        options = ("--batch-size", "2", "--checkpoint-interval", "2")
+        self.train("full.nnue", 5, *options, "--learning-rate", "0.03")
+        self.train("start.nnue", 3, *options, "--learning-rate", "0.03")
+        log = self.train("end.nnue", 5, *options, "--resume", str(self.root / "start.epoch-3.keras"))
+        self.assertEqual(log.count("positions  RMSE"), 2)
+        self.assertFalse((self.root / "end.epoch-2.nnue").exists())
+        for suffix in (".epoch-4.nnue", ".nnue"):
+            self.assertEqual((self.root / ("full" + suffix)).read_bytes(),
+                             (self.root / ("end" + suffix)).read_bytes())
+        full, resumed = [keras.models.load_model(self.root / f"{name}.epoch-5.keras")
+                         for name in ("full", "end")]
+        self.assertEqual(int(resumed.optimizer.iterations.numpy()), 10)
+        self.assertAlmostEqual(float(resumed.optimizer.learning_rate.numpy()), 0.03)
+        for actual, expected in zip(resumed.get_weights(), full.get_weights(), strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_resume_learning_rate_override(self):
+        self.train("start.nnue", 1)
+        self.train("end.nnue", 2, "--resume", str(self.root / "start.epoch-1.keras"),
+                   "--learning-rate", "0.02")
+        model = keras.models.load_model(self.root / "end.epoch-2.keras")
+        self.assertAlmostEqual(float(model.optimizer.learning_rate.numpy()), 0.02)
+        self.assertEqual(int(model.optimizer.iterations.numpy()), 2)
+
+    def test_existing_outputs_rejected_before_training(self):
+        for name in ("network.nnue", "network.epoch-5.nnue", "network.epoch-10.keras"):
+            path = self.root / name
+            path.write_bytes(b"existing")
+            with self.subTest(name=name), redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                self.train("network.nnue", 10)
+            self.assertIn(f"output already exists: {path}", errors.getvalue())
+            self.assertEqual(path.read_bytes(), b"existing")
+            path.unlink()
+
+    def test_invalid_options(self):
+        for name in ("bad.keras", "net.epoch-0.keras", "net.epoch-3.keras"):
+            (self.root / name).touch()
+        for option in ("--checkpoint-interval=0", "--checkpoint-interval=-1", "--batch-size=0",
+                       "--learning-rate=nan", "--resume=bad.keras", "--resume=net.epoch-0.keras",
+                       "--resume=missing.epoch-1.keras", "--resume=net.epoch-3.keras"):
+            option = option.replace("--resume=", f"--resume={self.root}/")
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.train("network.nnue", 3, option)
+            self.assertEqual(error.exception.code, 2)
 
 
 class TrainerTests(unittest.TestCase):

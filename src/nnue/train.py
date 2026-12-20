@@ -2,6 +2,8 @@
 
 import argparse
 import math
+import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +21,7 @@ SCORE_SCALE = 400
 DEFAULT_WDL_WEIGHT = 0.75
 
 
+@keras.utils.register_keras_serializable(package="rusty_engine")
 def sigmoid_mse(targets, outputs):
     return tf.reduce_mean(tf.square(tf.math.sigmoid(outputs) - targets), axis=-1)
 
@@ -138,13 +141,24 @@ def export(model, output):
         file.write(data.astype("<i4").tobytes())
 
 
+def save_checkpoint(model, path):
+    # Publish the complete archive without overwriting a concurrent run.
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        archive = Path(directory) / "model.keras"
+        model.save(archive)
+        path.hardlink_to(archive)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="FEN | white eval | result or legacy FEN | mover eval")
     parser.add_argument("output", type=Path, help="path for the quantized weights")
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--learning-rate", type=float, default=0.01)
+    parser.add_argument("--epochs", type=int, default=10, help="total target epochs (default: %(default)s)")
+    parser.add_argument("--batch-size", type=int, default=1024, help="positions per batch (default: %(default)s)")
+    parser.add_argument("--checkpoint-interval", type=int, default=5,
+                        help="epochs between intermediate NNUE exports (default: %(default)s)")
+    parser.add_argument("--resume", type=Path, help="continue from a final .epoch-N.keras checkpoint")
+    parser.add_argument("--learning-rate", type=float, help="SGD rate (default: 0.01 or saved rate on resume)")
     parser.add_argument("--wdl-weight", type=float, default=DEFAULT_WDL_WEIGHT,
                         help="game result weight from 0 to 1 (default: %(default)s)")
     args = parser.parse_args()
@@ -152,15 +166,44 @@ def main():
         parser.error("wdl-weight must be finite and between 0 and 1")
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("epochs and batch size must be positive")
-    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+    if args.checkpoint_interval < 1:
+        parser.error("checkpoint-interval must be positive")
+    if args.learning_rate is not None and (not math.isfinite(args.learning_rate) or args.learning_rate <= 0):
         parser.error("learning rate must be finite and positive")
-    if args.output.exists():
-        parser.error(f"output already exists: {args.output}")
+
+    if not args.output.name or not args.output.parent.is_dir():
+        parser.error("output must name a file in an existing directory")
+    completed = 0
+    if args.resume:
+        match = re.search(r"\.epoch-([1-9][0-9]*)\.keras\Z", args.resume.name)
+        if not match or not args.resume.is_file():
+            parser.error("--resume requires an existing .epoch-N.keras checkpoint")
+        completed = int(match[1])
+        if completed >= args.epochs:
+            parser.error("--epochs must exceed the completed epoch")
+
+    interval = args.checkpoint_interval
+    first = (completed // interval + 1) * interval
+    exports = {
+        epoch: args.output.with_name(f"{args.output.stem}.epoch-{epoch}.nnue")
+        for epoch in range(first, args.epochs, interval)
+    }
+    exports[args.epochs] = args.output
+    checkpoint = args.output.with_name(f"{args.output.stem}.epoch-{args.epochs}.keras")
+    for path in [*exports.values(), checkpoint]:
+        if path.exists() or path.is_symlink():
+            parser.error(f"output already exists: {path}")
 
     keras.utils.set_random_seed(0)
-    model = build_model(args.learning_rate)
     try:
-        for epoch in range(1, args.epochs + 1):
+        if args.resume:
+            model = keras.models.load_model(args.resume)
+            if args.learning_rate is not None:
+                model.optimizer.learning_rate.assign(args.learning_rate)
+        else:
+            model = build_model(args.learning_rate or 0.01)
+
+        for epoch in range(completed + 1, args.epochs + 1):
             squared_error = 0.0
             count = 0
             for inputs, targets in batches(args.dataset, args.batch_size, args.wdl_weight):
@@ -175,7 +218,12 @@ def main():
             rmse = math.sqrt(squared_error / count)
             print(f"epoch {epoch}/{args.epochs}  {count:,} positions  RMSE {rmse:.6f} expected score", flush=True)
 
-        export(model, args.output)
+            if epoch in exports:
+                export(model, exports[epoch])
+                print(f"saved {exports[epoch]}", flush=True)
+
+        save_checkpoint(model, checkpoint)
+        print(f"saved {checkpoint}", flush=True)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

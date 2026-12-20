@@ -18,7 +18,7 @@ Use numeric evaluations and omit mate scores.
 ```
 
 ```sh
-python3 src/nnue/train.py positions.txt network.nnue --epochs 10 --wdl-weight 0.75
+python3 src/nnue/train.py positions.txt network.nnue --epochs 12 --wdl-weight 0.75
 ```
 
 `--wdl-weight` sets the game result's share of the target and accepts finite
@@ -38,7 +38,43 @@ always use `eval_target`, even when mixed with three-column rows.
 The trainer streams mini-batches in file order and reports RMSE over all
 positions in each epoch in expected-score units (0 to 1). The sigmoid applies
 only during training. The exported network still produces a centipawn score.
-Pass `--help` to see the batch size and learning rate options.
+The defaults are 10 epochs, 1,024 positions per batch (`--batch-size`) and
+an SGD learning rate of 0.01 (`--learning-rate`). The trainer includes the
+last partial batch in each epoch.
+
+## Exports and resuming training
+
+The trainer exports a quantized network every five epochs. Set
+`--checkpoint-interval` to change this spacing. The final epoch always
+uses the requested output path, even when it falls on an interval boundary.
+Only the final epoch saves a full-precision Keras model with optimizer state.
+
+The 12-epoch command above produces these files.
+
+| Epoch | Engine export | Training checkpoint |
+| ---: | --- | --- |
+| 5 | `network.epoch-5.nnue` | |
+| 10 | `network.epoch-10.nnue` | |
+| 12 | `network.nnue` | `network.epoch-12.keras` |
+
+To continue through epoch 20, choose a fresh output path. The trainer
+checks all planned outputs before training and refuses to overwrite files.
+
+```sh
+python3 src/nnue/train.py positions.txt extended.nnue --resume network.epoch-12.keras --epochs 20
+```
+
+Keep the `.epoch-N.keras` suffix because the trainer reads the completed
+epoch from it. `--epochs` is the total target. This example trains epochs
+13 through 20, exports `extended.epoch-15.nnue`, then saves `extended.nnue`
+and `extended.epoch-20.keras`. The saved learning rate carries over unless
+you pass `--learning-rate`. To reproduce an uninterrupted run, use the same
+dataset in the same order and repeat any custom batch size and WDL weight.
+
+If training stops early, you can still compare completed `.nnue` exports
+in the engine. Resuming requires a final `.keras` checkpoint.
+
+## Engine format
 
 The 789,508-byte output contains little-endian signed 32-bit integers in
 `Nnue::new` parameter order.
