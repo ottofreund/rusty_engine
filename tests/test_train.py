@@ -1,12 +1,16 @@
+import io
+import math
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "nnue"))
-from train import HL_SIZE, INPUT_SIZE, batches, build_model, export, features
+from train import HL_SIZE, INPUT_SIZE, batches, build_model, export, features, main
 
 
 WHITE_FEN = "4k3/8/3p4/8/2N5/8/8/4K3 w - - 0 1"
@@ -42,7 +46,8 @@ class TrainerTests(unittest.TestCase):
             dataset.write_text(f"{WHITE_FEN} | 100\n{BLACK_FEN} | -100\n")
             [(inputs, targets)] = batches(dataset, 3)
             loss = float(model.train_on_batch(inputs, targets))
-            self.assertAlmostEqual(loss, (25 / 400) ** 2)
+            expected = 1 / (1 + math.exp(-75 / 400)) - 1 / (1 + math.exp(-100 / 400))
+            self.assertAlmostEqual(loss, expected ** 2, places=8)
             model.reset_metrics()
             self.assertLess(float(model.train_on_batch(inputs, targets)), loss)
 
@@ -60,18 +65,72 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(packed[biases_end], round(float(output_weights[0, 0]) * 400 * 64))
         self.assertEqual(packed[-1], round(float(output_bias[0]) * 400 * 256 * 64))
 
-    def test_result_rows_match_legacy_targets_for_both_movers(self):
+    def test_default_blend_for_both_movers(self):
         with tempfile.TemporaryDirectory() as directory:
             dataset = Path(directory) / "positions.txt"
-            for fen, mover_score in [(WHITE_FEN, 100), (BLACK_FEN, -100)]:
-                rows = [f"{fen} | {mover_score}"] + [
-                    f"{fen} | 100 | {result}" for result in ("0.0", "0.5", "1.0")
-                ]
-                dataset.write_text("\n".join(rows))
-                [(inputs, targets)] = batches(dataset, len(rows))
-                for i in range(1, len(rows)):
-                    np.testing.assert_array_equal(inputs[i], inputs[0])
-                    np.testing.assert_array_equal(targets[i], targets[0])
+            for fen, sign in [(WHITE_FEN, 1), (BLACK_FEN, -1)]:
+                dataset.write_text("".join(f"{fen} | 100 | {r}\n" for r in (0.0, 0.5, 1.0)))
+                [(_, targets)] = batches(dataset, 3)
+                evaluation = 1 / (1 + math.exp(-sign * 0.25))
+                results = np.array([0.0, 0.5, 1.0])[::sign]
+                np.testing.assert_allclose(targets[:, 0], 0.25 * evaluation + 0.75 * results)
+
+    def test_mixed_rows_and_configurable_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "positions.txt"
+            dataset.write_text(f"{BLACK_FEN} | -400\n{BLACK_FEN} | 400 | 0.0\n")
+            evaluation = 1 / (1 + math.e)
+            for weight in (0, 0.25, 0.5, 1):
+                [(inputs, targets)] = batches(dataset, 2, weight)
+                np.testing.assert_array_equal(inputs[0], inputs[1])
+                np.testing.assert_allclose(targets[:, 0], [evaluation, (1 - weight) * evaluation + weight])
+
+    def test_invalid_cli_weights(self):
+        for weight in ("-0.1", "1.1", "inf", "-inf", "nan", "invalid"):
+            with self.subTest(weight=weight), patch.object(
+                sys, "argv", ["train.py", "positions", "output", f"--wdl-weight={weight}"]
+            ), redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("wdl-weight", errors.getvalue())
+
+    def test_extreme_evaluations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "positions.txt"
+            dataset.write_text(f"{WHITE_FEN} | -1e30\n{WHITE_FEN} | 1e30\n")
+            [(_, targets)] = batches(dataset, 2)
+            np.testing.assert_array_equal(targets[:, 0], [0, 1])
+            for score in ("inf", "-inf", "nan", "1e50"):
+                dataset.write_text(f"{WHITE_FEN} | {score} | 1.0\n")
+                with self.assertRaisesRegex(ValueError, "positions.txt:1:.*score"):
+                    list(batches(dataset, 1, 1.0))
+
+    def test_epoch_rmse_weights_partial_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "positions.txt"
+            dataset.write_text(f"{WHITE_FEN} | 0 | 1.0\n" * 2 + f"{WHITE_FEN} | 0 | 0.5\n")
+            args = ["train.py", str(dataset), str(Path(directory) / "network.nnue"),
+                    "--epochs", "2", "--batch-size", "2", "--wdl-weight", "1"]
+            model = fixture_model()
+            model.optimizer.learning_rate.assign(0.0)
+            with patch.object(sys, "argv", args), patch("train.build_model", return_value=model), \
+                    redirect_stdout(io.StringIO()) as log:
+                main()
+            prediction = 1 / (1 + math.exp(-75 / 400))
+            rmse = math.sqrt((2 * (prediction - 1) ** 2 + (prediction - 0.5) ** 2) / 3)
+            self.assertEqual(log.getvalue().count(f"RMSE {rmse:.6f} expected score"), 2)
+
+    def test_export_rejects_output_accumulator_overflow(self):
+        model = fixture_model()
+        score = model.get_layer("score")
+        weights, biases = score.get_weights()
+        biases[0] = 400
+        score.set_weights([weights, biases])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "network.nnue"
+            with self.assertRaisesRegex(ValueError, "i32 output accumulator"):
+                export(model, output)
+            self.assertFalse(output.exists())
 
     def test_export_rejects_hidden_accumulator_overflow(self):
         model = fixture_model()

@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import tensorflow as tf
 from tensorflow import keras
 
 
@@ -15,6 +16,11 @@ HIDDEN_SCALE = 256
 OUTPUT_WEIGHT_SCALE = 64
 # Train in units of four pawns and convert back to centipawns on export.
 SCORE_SCALE = 400
+DEFAULT_WDL_WEIGHT = 0.75
+
+
+def sigmoid_mse(targets, outputs):
+    return tf.reduce_mean(tf.square(tf.math.sigmoid(outputs) - targets), axis=-1)
 
 
 def build_model(learning_rate):
@@ -34,7 +40,7 @@ def build_model(learning_rate):
             name="score",
         ),
     ])
-    model.compile(optimizer=keras.optimizers.SGD(learning_rate=learning_rate), loss="mse")
+    model.compile(optimizer=keras.optimizers.SGD(learning_rate=learning_rate), loss=sigmoid_mse)
     return model
 
 
@@ -62,10 +68,10 @@ def features(fen):
     return (white, black) if turn == "w" else (black, white)
 
 
-def batches(dataset, batch_size):
+def batches(dataset, batch_size, wdl_weight=DEFAULT_WDL_WEIGHT):
     inputs = np.zeros((batch_size, 2, INPUT_SIZE), dtype=np.float32)
     targets = np.empty((batch_size, 1), dtype=np.float32)
-    max_target = np.finfo(targets.dtype).max
+    max_score = float(np.finfo(targets.dtype).max)
     size = 0
     with dataset.open(encoding="utf-8") as rows:
         for line_number, row in enumerate(rows, 1):
@@ -75,20 +81,27 @@ def batches(dataset, batch_size):
                 fields = row.split("|")
                 fen = fields[0]
                 mover, opponent = features(fen)
-                if len(fields) == 2:
-                    mover_eval = float(fields[1])
-                elif len(fields) == 3:
-                    white_eval = float(fields[1])
+                if len(fields) not in (2, 3):
+                    raise ValueError("expected FEN | mover eval or FEN | white eval | game result")
+                mover_eval = float(fields[1])
+                mover_result = None
+                if len(fields) == 3:
                     if fields[2].strip() not in ("0.0", "0.5", "1.0"):
                         raise ValueError("expected one game result (0.0, 0.5 or 1.0)")
-                    mover_eval = -white_eval if fen.split(maxsplit=2)[1] == "b" else white_eval
-                else:
-                    raise ValueError("expected FEN | mover eval or FEN | white eval | game result")
-                target = mover_eval / SCORE_SCALE
-                if not math.isfinite(target) or abs(target) > max_target:
+                    mover_result = float(fields[2])
+                    if fen.split(maxsplit=2)[1] == "b":
+                        mover_eval = -mover_eval
+                        mover_result = 1 - mover_result
+                score = mover_eval / SCORE_SCALE
+                if not math.isfinite(score) or abs(score) > max_score:
                     raise ValueError("score must be finite and representable")
             except ValueError as error:
                 raise ValueError(f"{dataset}:{line_number}: {error}") from error
+
+            exp = math.exp(-abs(score))
+            target = 1 / (1 + exp) if score >= 0 else exp / (1 + exp)
+            if mover_result is not None:
+                target = (1 - wdl_weight) * target + wdl_weight * mover_result
 
             inputs[size, 0, mover] = 1
             inputs[size, 1, opponent] = 1
@@ -132,7 +145,11 @@ def main():
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--learning-rate", type=float, default=0.01)
+    parser.add_argument("--wdl-weight", type=float, default=DEFAULT_WDL_WEIGHT,
+                        help="game result weight from 0 to 1 (default: %(default)s)")
     args = parser.parse_args()
+    if not 0 <= args.wdl_weight <= 1:
+        parser.error("wdl-weight must be finite and between 0 and 1")
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("epochs and batch size must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -146,15 +163,17 @@ def main():
         for epoch in range(1, args.epochs + 1):
             squared_error = 0.0
             count = 0
-            for inputs, targets in batches(args.dataset, args.batch_size):
+            for inputs, targets in batches(args.dataset, args.batch_size, args.wdl_weight):
+                # Keras may return a running mean. Weight each batch by its actual size.
+                model.reset_metrics()
                 squared_error += float(model.train_on_batch(inputs, targets)) * len(targets)
                 count += len(targets)
             if not count:
                 raise ValueError("dataset contains no positions")
             if not math.isfinite(squared_error):
                 raise ValueError("training diverged; try a lower learning rate")
-            rmse = SCORE_SCALE * math.sqrt(squared_error / count)
-            print(f"epoch {epoch}/{args.epochs}  {count:,} positions  RMSE {rmse:.2f} cp", flush=True)
+            rmse = math.sqrt(squared_error / count)
+            print(f"epoch {epoch}/{args.epochs}  {count:,} positions  RMSE {rmse:.6f} expected score", flush=True)
 
         export(model, args.output)
     except (OSError, ValueError) as error:

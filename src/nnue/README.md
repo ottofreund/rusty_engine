@@ -8,8 +8,8 @@ Install TensorFlow with `python3 -m pip install tensorflow`.
 Prepare a shuffled text file with one `FEN | eval | result` row per position.
 Positive centipawn evals favor White. The trainer validates the result
 (`1.0` for a White win, `0.5` for a draw, `0.0` for a Black win) and
-converts the eval to the mover's perspective for the training target.
-Legacy two-column `FEN | eval` rows already use mover-relative scores.
+converts both values to the mover's perspective. For Black to move, it
+negates the eval and uses `1 - result`.
 Use numeric evaluations and omit mate scores.
 
 ```text
@@ -18,12 +18,27 @@ Use numeric evaluations and omit mate scores.
 ```
 
 ```sh
-python3 src/nnue/train.py positions.txt network.nnue --epochs 10
+python3 src/nnue/train.py positions.txt network.nnue --epochs 10 --wdl-weight 0.75
 ```
 
-The trainer streams mini-batches in file order, uses Keras to minimize mean
-squared error, and reports training RMSE in centipawns each epoch. Pass `--help`
-to see the batch size and learning rate options.
+`--wdl-weight` sets the game result's share of the target and accepts finite
+values from 0 to 1 inclusive. The default of 0.75 gives the result 75% and
+the evaluation 25%. The weight stays fixed across epochs.
+
+```text
+eval_target = sigmoid(mover_eval / 400)
+target = (1 - wdl_weight) * eval_target + wdl_weight * mover_result
+loss = mean((sigmoid(raw_output) - target) ** 2)
+```
+
+Use 1 for results alone or 0 for sigmoid-transformed evaluations alone.
+Legacy two-column `FEN | eval` rows already use mover-relative scores and
+always use `eval_target`, even when mixed with three-column rows.
+
+The trainer streams mini-batches in file order and reports RMSE over all
+positions in each epoch in expected-score units (0 to 1). The sigmoid applies
+only during training. The exported network still produces a centipawn score.
+Pass `--help` to see the batch size and learning rate options.
 
 The 789,508-byte output contains little-endian signed 32-bit integers in
 `Nnue::new` parameter order.
