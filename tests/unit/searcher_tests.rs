@@ -36,11 +36,49 @@ fn next_depth_uses_soft_target_and_projected_runtime() {
 }
 
 #[test]
-fn timed_search_polls_hard_limit_every_256_nodes() {
+fn timed_search_polls_hard_limit_at_poll_interval() {
     let control = SearchControl::new(Some(0), Some(0), None);
     assert!(control.time_expired());
-    assert!(!control.should_stop(255));
-    assert!(control.should_stop(256));
+    assert!(!control.should_stop(STOP_CHECK_INTERVAL - 1));
+    assert!(control.should_stop(STOP_CHECK_INTERVAL));
+}
+
+#[test]
+fn abort_before_first_root_move_restores_prior_pv() {
+    let move_gen = MoveGen::init();
+    let zobrist = Zobrist::default();
+    let mut pos = Position::default(&move_gen, &zobrist);
+    let mut searcher = Searcher::from(&pos, false);
+    searcher.search_config.log_uci_diagnostics = false;
+    searcher.search_config.quiescence = false;
+    searcher.search_config.search_mode = SearchMode::StaticDepth(3);
+    searcher.start_search(&move_gen, &zobrist, None);
+    let prior_pv = searcher.search_data[0].pv[..searcher.count_pv_moves(0)].to_vec();
+    let best_move = searcher.collect_best_move();
+    let ponder_move = searcher.collect_ponder_move();
+
+    // Put the next polling boundary at the first child, before a root move can
+    // finish. This exercises fallback without relying on machine speed.
+    searcher.search_data[0].positions_searched = STOP_CHECK_INTERVAL - 1;
+    searcher.search_config.search_mode = SearchMode::StaticDepth(4);
+    searcher.start_search(&move_gen, &zobrist, Some(Arc::new(AtomicBool::new(true))));
+
+    assert_eq!(searcher.search_data[0].completed_depth, 3);
+    assert_eq!(searcher.search_data[0].pv_ply_indices[1], 4);
+    assert_eq!(
+        searcher.search_data[0].pv[..searcher.count_pv_moves(0)],
+        prior_pv
+    );
+    assert_eq!(searcher.collect_best_move(), best_move);
+    assert_eq!(searcher.collect_ponder_move(), ponder_move);
+
+    pos.make_move(prior_pv[0], true, false, false, &move_gen, &zobrist);
+    searcher.sync_new_move(&pos, Some(prior_pv[0]));
+    assert_eq!(
+        searcher.search_data[0].pv[..searcher.count_pv_moves(0)],
+        prior_pv[1..]
+    );
+    assert_eq!(searcher.search_data[0].completed_depth, 2);
 }
 
 #[test]
