@@ -1,6 +1,6 @@
 # Rusty Engine
 
-Rusty Engine is a work-in-progress chess engine written in Rust. It combines a
+Rusty Engine is a strong chess engine written in Rust. It combines a
 bitboard-based chess core, perft-tested legal move generation, iterative-deepening
 principal-variation search, and a UCI command-line interface.
 
@@ -177,8 +177,6 @@ Run benchmarks in release mode and one at a time to avoid CPU contention between
 tests. Search diagnostics are disabled during measurements; benchmark summaries
 are printed afterward.
 
-## Remaining Work
+## Possible Future Work
 
-Planned work includes multithreaded search, search extensions, richer positional
-terms, large-page allocation for the transposition table, and full UCI pondering
-with `go ponder` and `ponderhit`.
+Advanced NNUE-architecture, search improvements, UCI ponder
