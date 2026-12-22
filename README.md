@@ -76,7 +76,11 @@ principal-variation search, and a UCI command-line interface.
   and FEN loading, with image and evaluation assets embedded in the binary
 
 ## Quick Start
+### Option 1. Download release executable
 
+Choose Windows, Linux, or M-series Mac with GUI versions for Windows & Mac.
+
+### Option 2. Build from source
 Requires a current stable Rust toolchain with Cargo.
 
 ```sh
